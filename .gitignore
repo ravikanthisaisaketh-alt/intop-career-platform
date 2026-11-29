@@ -1,0 +1,26 @@
+# dependencies
+node_modules/
+
+# Next.js build output
+.next/
+out/
+
+# secrets: NEVER commit these
+.env
+.env.local
+.env.*.local
+
+# deployment
+.vercel
+
+# build artifacts and backups
+*.tsbuildinfo
+*.bak
+
+# tests
+coverage/
+playwright-report/
+test-results/
+
+# OS / editor
+.DS_Store
