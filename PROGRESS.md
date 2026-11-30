@@ -136,3 +136,8 @@ Needs you: `npx drizzle-kit push` for `intop_dev` and Neon (new table `chat_mess
 **Needs you:** `npx drizzle-kit push` for `intop_dev` and for Neon (the chatbot's table `chat_messages`, 3 CHECK constraints, indexes are missing there today); restart `npm run dev`; rotate the exposed credentials; decide about deleting `src/lib/mockStore.ts`.
 
 **Not started (deferred by you):** Phases 4-7 (load testing, full security review/scans, GitHub Actions, Prometheus/ELK/Grafana).
+
+## FINAL TEST ROUND (before deployment)
+
+Static: typecheck 0 errors, lint 0 errors, production build OK. Vitest (all layers + real-model file): **313 tests, 312 passed, 0 failed, 0 skipped, 1 TODO**. Playwright: **39 of 39 passed**. Google sign-in is configured correctly (Google accepted the client ID, the return address and the client secret); the real sign-in with a test-user Gmail is the one thing left for you to try by hand.
+New this round: `DEPLOY_CHECKLIST.md`; `maxDuration = 60` on the API route so slow chat answers are not cut off on hosts that cap functions; your Neon database received the chatbot table, 5 CHECK rules and 3 indexes (`drizzle-kit push`).

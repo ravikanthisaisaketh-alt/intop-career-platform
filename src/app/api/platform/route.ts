@@ -15,6 +15,9 @@ import { cookies } from 'next/headers';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createRemoteJWKSet, jwtVerify, SignJWT } from 'jose';
 export const dynamic = 'force-dynamic';
+// Hosts that cap serverless functions (e.g. Vercel) need to know a request may run up to 60 s: a chat answer that waits for a slow
+// model (per-attempt timeout 15 s, up to 3 attempts, plus streaming) must not be cut off mid-sentence. Ignored when self-hosting.
+export const maxDuration = 60;
 // ---- Honest failures: never report success when the database said no (BUG-3) ----
 class InputError extends Error {
   constructor(message: string, public status = 400) { super(message); }

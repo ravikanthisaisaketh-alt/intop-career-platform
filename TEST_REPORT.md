@@ -7,8 +7,8 @@ Branch `rebuild`. Environment: Node 22, Postgres 16 (local, test database `intop
 
 | Check | Result |
 |---|---|
-| API / unit / integration / regression tests (Vitest) | **313 tests: 304 passed, 0 failed**, 8 skipped on purpose (opt-in real-model file), 1 TODO (a known gap, see section 6) |
-| Browser system tests (Playwright, real Chromium) | **39 tests: 39 passed** (36 desktop, 3 phone). 38 passed in the full run and the one failure was a test-precision mistake, fixed and re-run green |
+| API / unit / integration / regression tests (Vitest, **with the real-model file enabled**, `REAL_AI=1`) | **313 tests: 312 passed, 0 failed, 0 skipped**, 1 TODO (a known gap, see section 6). 34 test files. About 7.5 minutes. Includes 8 real-Gemini behaviour tests and ~20 real Google calls |
+| Browser system tests (Playwright, real Chromium) | **39 of 39 passed** (36 desktop, 3 phone), about 4 minutes |
 | TypeScript | 0 errors |
 | ESLint | 0 errors (a few warnings, none new) |
 | Production build (`npm run build`) | succeeds |
@@ -91,4 +91,4 @@ The harness starts its own server on port 3100 in its own build folder (`.next-t
 4. Rotate the credentials that were exposed (the original Neon password and the Gmail app password).
 
 ## 9. Runs this report is based on
-Full Vitest run with coverage (313 tests) and the consolidated Playwright run (39 tests) on 2026-11-30; the one browser failure (a test-precision mistake about listing cards inside the bubble) was fixed and re-run green. Logs are in `test-results/` (git-ignored).
+The FINAL run (static checks, then Vitest with `REAL_AI=1`, then Playwright, one after another: 313 + 39 tests, all green) and, earlier, a full Vitest run with coverage (304 passed, 8 opt-in skipped) and a Playwright run, on 2026-11-30; the one browser failure (a test-precision mistake about listing cards inside the bubble) was fixed and re-run green. Logs are in `test-results/` (git-ignored).
