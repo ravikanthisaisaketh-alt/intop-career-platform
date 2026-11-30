@@ -72,3 +72,19 @@ Each entry: what changed, why, and what was considered and NOT chosen.
 - **Not chosen:** sequential "try the second model only after the first fails" (user waits the whole timeout first); a "latest" alias (silently changes behaviour); keeping thinking on (hidden reasoning tokens use up `maxOutputTokens` and can leave empty answers); an in-memory-only history (lost on restart, not shared between servers).
 - **Test strategy:** the given tests run against the REAL model. Failure modes (bad key, 429, 503, 504, hang, empty, blocked, garbage, slow primary) use a fault-injecting proxy in front of the real API, which is the only fake and is labelled as such. Real-API error behaviour is proven separately by tests that call Google with a bad key, an unknown model, a 1 ms timeout and an unreachable server. If Google is degraded for a whole retry window, a real-model test is SKIPPED (visible), not passed. `SKIP_REAL_AI=1` skips all real calls.
 - **Limits worth knowing:** the "one question at a time" guard and the hourly/daily counters are per server process / per database respectively; the in-flight guard is not shared between several server instances. Answers are plain text rendered as text (no HTML). Quality of recommendations depends on the 14 demo listings.
+
+## BUG-14: search ignored the type/mode/location filters (found by the integration journey)
+- **What:** when a search matched no text field, the code fell back to searching skills lists but read EVERY listing and ignored the filters, so "Internship + python" also returned Jobs and Hackathons. The fallback is now a second SQL query that applies the same filters.
+- **Why it was missed:** each single-endpoint test passed; only a realistic journey (search "python" AND filter to Internship) exposed it.
+- **Not chosen:** adding skills to the main text search (the given test requires every text-search result to contain the term in a text field; skills stay a fallback).
+- **Proof:** 7 regression tests; 3 fail on the old code.
+
+## Request size limits
+- **What:** every endpoint refuses request bodies over 64 KB with HTTP 413; the resume upload allows 8 MB (a 5 MB file is about 6.7 MB as base64). Checked from the Content-Length header first and again while reading, so chunked uploads cannot bypass it.
+- **Why:** the server used to read and parse any body size (10 MB sent to login was accepted), a cheap way to waste memory.
+- **Not chosen:** relying on a reverse proxy only (the app would be unprotected anywhere it runs without one).
+- **Note:** when the server refuses an upload early it closes the connection, which is standard; clients should not reuse that connection.
+
+## Integration test suite (tests/integration)
+- New-user journey (13 steps, database checked after each), password-reset journey, admin <-> user catalogue journey, role changes taking effect immediately, account deletion leaving no orphans, cross-user isolation across every feature (proved by byte-for-byte snapshots of the victim's rows), 7 concurrency tests, and a 1,000+ request hostile-input sweep over every endpoint as anonymous, user and admin (no 5xx, no HTML, no leaked internals, no privilege change).
+- Known gap recorded as a visible TODO test: a password reset does not sign out sessions that already exist (JWT sessions are stateless).

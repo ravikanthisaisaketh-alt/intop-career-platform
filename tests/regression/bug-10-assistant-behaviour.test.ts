@@ -151,7 +151,8 @@ describe("assistant: bad input never reaches the provider", () => {
     const u = await createUser();
     await fakeGemini.alwaysAnswer();
     const bad: unknown[] = [undefined, "", "   \n\t  ", 42, true, null, ["hi"], { text: "hi" }, "x".repeat(1001), "y".repeat(100_000), "hello\u0000world"];
-    for (const message of bad) expect((await ask(u.cookie, message)).status, JSON.stringify(message)?.slice(0, 30)).toBe(400);
+    // a 100,000-character message makes the whole request exceed the 64 KB body limit, so it is refused as 413 before anything is parsed
+    for (const message of bad) expect((await ask(u.cookie, message)).status, JSON.stringify(message)?.slice(0, 30)).toBe(typeof message === "string" && message.length > 60_000 ? 413 : 400);
     expect(await fakeGemini.log()).toHaveLength(0);
     expect(await history(u.cookie)).toEqual([]);
   });
@@ -207,6 +208,33 @@ describe("assistant: provider failures are handled honestly (scripted fake provi
       }
     });
   }
+
+  it("a SHORT per-minute rate limit (Google says retry in 1 s) is waited out and the same model answers: the user never notices", async () => {
+    const u = await createUser();
+    const limited = { error: { code: 429, message: "quota", status: "RESOURCE_EXHAUSTED", details: [{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "1s" }] } };
+    await fakeGemini.rule({ type: "error", status: 429, body: limited }, { model: PRIMARY, times: 1 });
+    await fakeGemini.rule({ type: "ok", text: "Answered after the short wait." }, { model: PRIMARY });
+    const t0 = Date.now();
+    const res = await ask(u.cookie, "hello");
+    expect(res.status).toBe(200);
+    expect(res.json.reply).toBe("Answered after the short wait.");
+    expect(res.json.provider).toContain(PRIMARY);
+    expect(Date.now() - t0).toBeGreaterThanOrEqual(1000); // it really waited the 1 s Google asked for
+    expect((await fakeGemini.log()).map((c) => c.model)).toEqual([PRIMARY, PRIMARY]); // same model twice, fallback never needed
+  });
+
+  it("a LONG limit (the daily quota: retry in hours) is NOT waited for: fail fast, use the fallback", async () => {
+    const u = await createUser();
+    const daily = { error: { code: 429, message: "daily quota", status: "RESOURCE_EXHAUSTED", details: [{ "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "65468s" }] } };
+    await fakeGemini.rule({ type: "error", status: 429, body: daily }, { model: PRIMARY });
+    await fakeGemini.rule({ type: "ok", text: "Fallback answer." });
+    const t0 = Date.now();
+    const res = await ask(u.cookie, "hello");
+    expect(res.status).toBe(200);
+    expect(res.json.provider).toContain(FALLBACK);
+    expect(Date.now() - t0).toBeLessThan(3000);
+    expect((await fakeGemini.log()).map((c) => c.model)).toEqual([PRIMARY, FALLBACK]);
+  });
 
   it("provider hangs forever on the primary only: the hedge starts the fallback and the user still gets an answer quickly", async () => {
     const u = await createUser();

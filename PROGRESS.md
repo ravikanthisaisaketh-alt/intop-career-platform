@@ -118,3 +118,11 @@ Chatbot facts that matter:
 - Conversation memory is stored in `chat_messages`; the UI loads it, shows listing cards and has a "New chat" button.
 
 Needs you: `npx drizzle-kit push` for `intop_dev` and Neon (new table `chat_messages`, CHECK constraints, indexes). Not browser-tested yet.
+
+## Update: integration testing round (Phase 3)
+
+- **New:** integration journeys (new user, password reset, admin <-> user, account deletion, isolation across every feature, concurrency, a 1,000+ request hostile-input sweep). They found **BUG-14** (search ignored the type/mode/location filters when it fell back to skills) and the missing **request size limit** (a 10 MB body was accepted); both fixed with regression tests. A real-model test also exposed that the assistant trusted the account's first name over what the user said in the chat; the prompt now says the conversation outranks the profile. The adapter's `attempts` metric over-counted skipped retries; fixed and pinned with exact tests.
+- **Resilience added to the assistant:** a short per-minute rate limit (Google says "retry in N s", N <= 8) is waited out once; a long one (the daily quota) is not waited for.
+- **Test harness:** the test server now builds into its own folder (`.next-test`), so `npm run dev` and `npm test` can run at the same time (they used to kill each other: Next.js allows one dev server per build folder). Fake-AI rules are reset before every test.
+- **The "database login" errors on your dev server were a network problem, not a code bug:** your router's DNS (192.168.29.1) answered REFUSED for the Neon hostname (public DNS resolved it fine), so the app could not find the database and login/health failed. With your approval the Wi-Fi connection "VijayGokhale_5G" now uses 1.1.1.1 / 8.8.8.8 (undo: `nmcli connection modify "VijayGokhale_5G" ipv4.dns "" ipv4.ignore-auto-dns no ipv6.dns "" ipv6.ignore-auto-dns no && nmcli device reapply wlp0s20f3`). The same flaky resolver probably caused part of the "Google is overloaded" failures seen earlier today.
+- Known gap kept as a visible TODO test: a password reset does not sign out sessions that already exist.

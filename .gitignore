@@ -3,6 +3,8 @@ node_modules/
 
 # Next.js build output
 .next/
+# separate build folder used only by the automated tests
+.next-test/
 out/
 
 # secrets: NEVER commit these

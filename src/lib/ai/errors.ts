@@ -3,7 +3,8 @@
 export type AiErrorKind = 'not_configured' | 'bad_key' | 'rate_limited' | 'timeout' | 'unavailable' | 'blocked' | 'empty' | 'bad_request';
 
 export class AiError extends Error {
-  constructor(public kind: AiErrorKind, message: string, public detail?: string) {
+  // retryAfterMs: how long the provider asked us to wait (only set for rate limits that say so)
+  constructor(public kind: AiErrorKind, message: string, public detail?: string, public retryAfterMs?: number) {
     super(message);
     this.name = 'AiError';
   }

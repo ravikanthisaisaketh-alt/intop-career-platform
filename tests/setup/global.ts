@@ -1,7 +1,7 @@
 import "dotenv/config";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, mkdirSync, openSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { startFakeGemini } from "../helpers/fakeGeminiServer";
@@ -48,10 +48,9 @@ export async function setup() {
   if (await portInUse(PORT)) {
     throw new Error(`Port ${PORT} is already in use. Stop whatever is using it or set TEST_PORT.`);
   }
-  if (await portInUse(3000)) {
-    // Next.js allows only ONE "next dev" per project folder (it keeps a lock in .next/).
-    throw new Error("A dev server is running on port 3000. Stop it (Ctrl+C) before running tests; Next.js allows one dev server per folder.");
-  }
+  // The test server builds into its OWN folder (.next-test), so your `npm run dev` (which uses .next) can keep running.
+  const testDist = path.join(ROOT, ".next-test");
+  rmSync(testDist, { recursive: true, force: true }); // always start from a clean build folder
 
   // A throwaway signing secret for this run only. Tests read it to forge cookies/tokens.
   const authSecret = randomBytes(32).toString("hex");
@@ -100,6 +99,7 @@ export async function setup() {
       GOOGLE_CLIENT_ID: "",
       GOOGLE_CLIENT_SECRET: "",
       NEXT_TELEMETRY_DISABLED: "1",
+      NEXT_DIST_DIR: ".next-test",
     },
   });
   closeSync(logFd);

@@ -29,9 +29,30 @@ const hasNul = (v: unknown, depth = 0): boolean => {
 };
 // Accept only real strings from the request body (String(["x"]) would silently turn arrays/objects into text).
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
-const body = async (req: NextRequest): Promise<Record<string, any>> => {
+// Largest request body we will read. Ordinary requests are tiny (a profile, a question, a login), so 64 KB is generous.
+// Only the resume upload (a 5 MB file sent as base64, about 6.7 MB) gets more, with headroom so oversize files reach the route's own clear error. Checked from the Content-Length header
+// first, and again while reading, so a client that sends chunks without a length cannot slip past.
+const MAX_BODY_BYTES = 64 * 1024;
+const MAX_UPLOAD_BODY_BYTES = 12 * 1024 * 1024; // above the resume route's own 5 MB-file check (which answers 400); this only stops absurd bodies
+async function readLimited(req: NextRequest, limit: number): Promise<string> {
+  const declared = Number(req.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > limit) throw new InputError('Request body is too large.', 413);
+  if (!req.body) return '';
+  const reader = req.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) { await reader.cancel().catch(() => undefined); throw new InputError('Request body is too large.', 413); }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+const body = async (req: NextRequest, limit = MAX_BODY_BYTES): Promise<Record<string, any>> => {
   let data: unknown;
-  try { data = await req.json(); } catch { return {}; }
+  try { data = JSON.parse(await readLimited(req, limit)); } catch (err) { if (err instanceof InputError) throw err; return {}; } // unreadable JSON counts as an empty body, as before
   if (hasNul(data)) throw new InputError('Request contains invalid characters.');
   return (data && typeof data === 'object' && !Array.isArray(data) ? data : {}) as Record<string, any>;
 };
@@ -210,15 +231,19 @@ async function handleGet(req: NextRequest) {
       return item ? Response.json({ opportunity: item, match: matchOpportunity(item, user) }) : errorResponse('Opportunity not found', 404);
     }
     const search = p.get('search')?.trim().slice(0, 100), type = p.get('type'), location = p.get('location'), mode = p.get('mode');
-    const conditions = [];
-    if (search) conditions.push(or(ilike(opportunities.title, like(search)), ilike(opportunities.company, like(search)), ilike(opportunities.location, like(search)), ilike(opportunities.description, like(search)))!);
-    if (type && type !== 'All') conditions.push(eq(opportunities.type, type));
-    if (location && location !== 'All') conditions.push(ilike(opportunities.location, like(location)));
-    if (mode && mode !== 'All') conditions.push(eq(opportunities.mode, mode));
-    const rows = await db.select().from(opportunities).where(conditions.length ? and(...conditions) : undefined).orderBy(desc(opportunities.featured), desc(opportunities.createdAt));
-    const skillSearch = search?.toLowerCase();
-    const allRows = skillSearch && rows.length === 0 ? await db.select().from(opportunities).orderBy(desc(opportunities.createdAt)) : rows;
-    const filtered = skillSearch && rows.length === 0 ? allRows.filter(o => o.skills.some(s => s.toLowerCase().includes(skillSearch))) : rows;
+    const filters = [];
+    if (type && type !== 'All') filters.push(eq(opportunities.type, type));
+    if (location && location !== 'All') filters.push(ilike(opportunities.location, like(location)));
+    if (mode && mode !== 'All') filters.push(eq(opportunities.mode, mode));
+    const textMatch = search ? or(ilike(opportunities.title, like(search)), ilike(opportunities.company, like(search)), ilike(opportunities.location, like(search)), ilike(opportunities.description, like(search)))! : undefined;
+    const conds = textMatch ? [textMatch, ...filters] : filters;
+    const order = [desc(opportunities.featured), desc(opportunities.createdAt)] as const;
+    const rows = await db.select().from(opportunities).where(conds.length ? and(...conds) : undefined).orderBy(...order);
+    // Nothing matched the text fields: look in the skills lists instead. The type/mode/location filters STILL apply
+    // (this fallback used to read every listing and ignore them, so "Internship + python" returned Jobs too: BUG-14).
+    const filtered = search && rows.length === 0
+      ? await db.select().from(opportunities).where(and(sql`array_to_string(${opportunities.skills}, ' ') ilike ${like(search)}`, ...filters)).orderBy(...order)
+      : rows;
     return Response.json({ opportunities: filtered.map(o => ({ ...o, match: matchOpportunity(o, user) })) });
   }
   if (!user) return errorResponse('Please sign in to continue', 401);
@@ -243,7 +268,7 @@ async function handleGet(req: NextRequest) {
   return errorResponse('Not found', 404);
 }
 async function handlePost(req: NextRequest) {
-  const root = params(req).get('resource'), data = await body(req);
+  const root = params(req).get('resource'), data = await body(req, params(req).get('resource') === 'resume' ? MAX_UPLOAD_BODY_BYTES : MAX_BODY_BYTES);
   // 1. Send OTP for Registration
   if (root === 'send-otp' || root === 'register-send-otp') {
     const emailRaw = str(data.email).trim().toLowerCase();

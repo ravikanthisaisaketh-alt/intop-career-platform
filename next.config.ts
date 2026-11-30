@@ -10,6 +10,9 @@ const securityHeaders = [
 ];
 
 const nextConfig: NextConfig = {
+  // Next.js allows ONE dev server per build folder. The automated tests set NEXT_DIST_DIR so their server uses its own folder
+  // and can run while you keep `npm run dev` open. Normal use is unchanged (.next).
+  distDir: process.env.NEXT_DIST_DIR || '.next',
   poweredByHeader: false, // do not advertise "X-Powered-By: Next.js"
   // pdf-parse / pdfjs-dist are written for plain Node and crash when webpack bundles them (BUG-13: PDF upload failed).
   // Listing them here makes Next load them straight from node_modules.

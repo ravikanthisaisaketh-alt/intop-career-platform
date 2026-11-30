@@ -84,8 +84,10 @@ describe("REGRESSION BUG-12: no hardcoded account, no session without a real dat
   });
 
   it("login input of the wrong type or absurd size is a clean 401, never a 500", async () => {
-    for (const body of [{ email: ["a@b.c"], password: "x" }, { email: "a@b.c", password: { $ne: 1 } }, { email: "x".repeat(100_000), password: "y".repeat(100_000) }, { email: null, password: null }]) {
+    for (const body of [{ email: ["a@b.c"], password: "x" }, { email: "a@b.c", password: { $ne: 1 } }, { email: "x".repeat(5_000), password: "y".repeat(5_000) }, { email: null, password: null }]) {
       expect((await post("login", { body })).status).toBe(401);
     }
+    // 200 KB of credentials exceeds the request-size limit: refused before any password work is done
+    expect((await post("login", { body: { email: "x".repeat(100_000), password: "y".repeat(100_000) }, headers: { Connection: "close" } })).status).toBe(413);
   });
 });

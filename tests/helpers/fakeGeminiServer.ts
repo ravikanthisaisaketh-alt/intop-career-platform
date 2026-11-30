@@ -24,6 +24,17 @@ type Logged = { model: string; path: string; hasKeyHeader: boolean; body: any };
 
 const UPSTREAM = "https://generativelanguage.googleapis.com";
 
+// REAL calls to Google are spaced out by at least this long. Google's free tier rejects bursts with 429, so a test run that
+// fires ten real calls back to back would fail for reasons that have nothing to do with the code. Only affects tests.
+const MIN_GAP_MS = Number(process.env.TEST_UPSTREAM_GAP_MS ?? 3000);
+let nextSlot = 0;
+const waitForSlot = async () => {
+  const now = Date.now();
+  const mine = Math.max(now, nextSlot);
+  nextSlot = mine + MIN_GAP_MS;
+  if (mine > now) await new Promise((r) => setTimeout(r, mine - now));
+};
+
 export function startFakeGemini(): Promise<{ url: string; stop: () => Promise<void> }> {
   let rules: Rule[] = [];
   let log: Logged[] = [];
@@ -62,6 +73,7 @@ export function startFakeGemini(): Promise<{ url: string; stop: () => Promise<vo
       case "hang": open.add(res); return; // never answer; the app's timeout must save it
       case "passthrough": {
         try {
+          await waitForSlot();
           const headers: Record<string, string> = {};
           for (const [k, v] of Object.entries(req.headers)) if (typeof v === "string" && !["host", "connection", "content-length", "accept-encoding"].includes(k)) headers[k] = v;
           const up = await fetch(UPSTREAM + req.url, { method: req.method, headers, body: req.method === "GET" ? undefined : raw });

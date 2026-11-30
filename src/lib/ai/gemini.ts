@@ -26,6 +26,7 @@ export type GeminiConfig = {
   thinkingBudget: number;
 };
 
+const MAX_BACKOFF_MS = 8_000; // longest "retry in N seconds" we will wait for
 const BLOCKED_FINISH = new Set(['SAFETY', 'PROHIBITED_CONTENT', 'BLOCKLIST', 'SPII', 'RECITATION', 'IMAGE_SAFETY']);
 // When both models fail, report the failure that tells the user/operator the most.
 const PRIORITY: AiErrorKind[] = ['bad_key', 'blocked', 'rate_limited', 'timeout', 'unavailable', 'empty', 'bad_request', 'not_configured'];
@@ -40,7 +41,11 @@ export function classifyError(err: unknown, secret = ''): AiError {
     const apiStatus = /"status":\s*"([A-Z_]+)"/.exec(msg)?.[1] ?? '';
     const detail = `${e.status} ${apiStatus}`.trim();
     if (e.status === 401 || e.status === 403 || /API_KEY_INVALID|API key not valid/i.test(msg)) return new AiError('bad_key', 'The provider rejected the API key', detail);
-    if (e.status === 429) return new AiError('rate_limited', 'The provider rate limit was hit', detail);
+    if (e.status === 429) {
+      // Google says how long to wait: a few seconds for a per-minute limit, many hours for the daily quota.
+      const seconds = Number(/"retryDelay"\s*:\s*"(\d+(?:\.\d+)?)s"/.exec(msg)?.[1]);
+      return new AiError('rate_limited', 'The provider rate limit was hit', detail, Number.isFinite(seconds) ? Math.round(seconds * 1000) : undefined);
+    }
     if (e.status === 408 || e.status === 504) return new AiError('timeout', 'The provider did not answer in time', detail);
     if (e.status === 400) return new AiError('bad_request', 'The provider rejected the request', `${detail} ${scrub(msg)}`);
     return new AiError('unavailable', 'The provider is unavailable', detail); // 404 (retired model), 5xx, anything else
@@ -73,7 +78,8 @@ export class GeminiProvider implements ChatProvider {
     const worthRetrying = (f?: AiError) => !f || f.kind === 'timeout' || f.kind === 'empty' || (f.kind === 'unavailable' && !/^404/.test(f.detail ?? ''));
     return new Promise<GenerateResult>((resolve, reject) => {
       const failures: AiError[] = [];
-      let started = 0;
+      let started = 0; // position in the plan (a skipped step still moves this on)
+      let requests = 0; // requests REALLY sent: this is what we report as 'attempts'
       let running = 0;
       let done = false;
       let primaryFailure: AiError | undefined;
@@ -85,9 +91,10 @@ export class GeminiProvider implements ChatProvider {
         if (i >= plan.length) return false;
         if (i === plan.length - 1 && i > 0 && !worthRetrying(primaryFailure)) { started = plan.length; return false; }
         started++;
+        requests++;
         running++;
-        this.callOnce(plan[i], system, turns, controllers[i].signal).then(
-          (out) => { if (!done) finish(() => resolve({ ...out, model: plan[i], attempts: started })); },
+        this.callWithShortBackoff(plan[i], system, turns, controllers[i].signal).then(
+          (out) => { if (!done) finish(() => resolve({ ...out, model: plan[i], attempts: requests })); },
           (err) => {
             running--;
             if (done) return; // the loser of a race: cancelled on purpose, nothing to report
@@ -104,6 +111,22 @@ export class GeminiProvider implements ChatProvider {
       };
       next();
     });
+  }
+
+  // A per-minute rate limit usually clears in seconds: when Google says "retry in N s" and N is small, wait that long and
+  // ask the same model once more (cancellable). A long wait (the daily quota: hours) is never waited for: fail fast instead.
+  private async callWithShortBackoff(model: string, system: string, turns: ChatTurn[], cancel: AbortSignal) {
+    try {
+      return await this.callOnce(model, system, turns, cancel);
+    } catch (err) {
+      const failure = classifyError(err, this.cfg.apiKey);
+      if (failure.kind !== 'rate_limited' || failure.retryAfterMs === undefined || failure.retryAfterMs > MAX_BACKOFF_MS) throw failure;
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, failure.retryAfterMs! + 250);
+        cancel.addEventListener('abort', () => { clearTimeout(timer); reject(Object.assign(new Error('aborted'), { name: 'AbortError' })); }, { once: true });
+      });
+      return await this.callOnce(model, system, turns, cancel);
+    }
   }
 
   private async callOnce(model: string, system: string, turns: ChatTurn[], cancel: AbortSignal) {
