@@ -18,5 +18,65 @@
 .chat-cards{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
 .chat-card{border:1px solid rgba(255,255,255,.18);background:rgba(255,255,255,.06);color:inherit;border-radius:999px;padding:6px 12px;font-size:.82rem;cursor:pointer}
 .chat-card:hover{background:rgba(255,255,255,.14)}
-.chat-reset{margin-left:8px;border:1px solid rgba(255,255,255,.18);background:transparent;color:inherit;border-radius:999px;padding:4px 12px;font-size:.78rem;cursor:pointer}
+
+/* ===== Chat assistant: shared panel + floating widget ===== */
+.ai-photo{background:none;padding:0;overflow:hidden;border-radius:50%}
+.ai-photo img{width:100%;height:100%;display:block;border-radius:50%}
+.ai-avatar.ai-photo.small{border-radius:50%}
+.chat-reset{margin-left:auto;border:1px solid #4c425d;background:transparent;color:#cbbff0;border-radius:999px;padding:5px 12px;font-size:10px;cursor:pointer}
+.chat-reset:hover:not(:disabled){background:#2a2640}
 .chat-reset:disabled{opacity:.4;cursor:default}
+.chat-close{border:0;background:transparent;color:#a9afbf;width:30px;height:30px;border-radius:8px;display:grid;place-items:center;cursor:pointer;margin-left:4px}
+.chat-close:hover{background:#2a2e3b;color:#fff}
+.chat-text{white-space:pre-wrap;overflow-wrap:anywhere}
+.chat-caret{display:inline-block;width:7px;height:14px;margin-left:2px;vertical-align:-2px;background:#b7a2ff;border-radius:2px;animation:blink .8s infinite alternate}
+.chat-note{color:#9a96b0;font-size:10px}
+.chat-error{margin-top:8px;padding:8px 10px;border-radius:7px;background:#3a2530;border:1px solid #6b3a4c;color:#ffb9c9;font-size:11px;line-height:1.5}
+.chat-error button{margin-left:8px;border:0;background:#b5a2fb;color:#171222;border-radius:6px;padding:3px 9px;font-size:10px;font-weight:600;cursor:pointer}
+.chat-cards{display:flex;flex-wrap:wrap;gap:7px;margin-top:10px}
+.chat-card{border:1px solid #5b4f86;background:#2b2742;color:#e6dfff;border-radius:999px;padding:6px 12px;font-size:10.5px;cursor:pointer;text-align:left}
+.chat-card:hover{background:#3a3459;border-color:#8c79c6}
+.chat-starters{display:flex;flex-direction:column;gap:7px;margin:2px 0 0 34px}
+.chat-starters button{border:1px solid #353844;background:#21242e;color:#d5d4df;border-radius:9px;padding:9px 11px;font-size:11px;text-align:left;cursor:pointer}
+.chat-starters button:hover:not(:disabled){border-color:#8c79c6;background:#262a37}
+.chat-starters button:disabled{opacity:.5;cursor:default}
+.chat-input{align-items:flex-end;position:relative}
+.chat-input textarea{flex:1;background:none;border:0;outline:0;color:#f3f3f6;padding:7px;font:inherit;font-size:12px;line-height:1.5;resize:none;min-width:0;max-height:120px}
+.chat-input button{flex-shrink:0;cursor:pointer}
+.chat-input button:disabled{opacity:.4;cursor:default}
+.chat-input .chat-stop{background:#ef8e9f;color:#2a1119}
+.chat-count{position:absolute;right:52px;bottom:-15px;font-size:9px;color:#8c93a4}
+.chat-count.over{color:#ff8fa3}
+.chat-guest{padding:0 16px 18px;display:flex;justify-content:center}
+.chat-input:focus-within{border-color:#8c79c6}
+
+.chat-fab{position:fixed;right:24px;bottom:24px;z-index:60;width:60px;height:60px;padding:0;border:0;border-radius:50%;background:#8b79ef;cursor:pointer;box-shadow:0 8px 26px #000a,0 0 0 4px #a999f733;transition:transform .15s ease,box-shadow .15s ease}
+.chat-fab img{width:100%;height:100%;border-radius:50%;display:block}
+.chat-fab:hover{transform:scale(1.07);box-shadow:0 10px 30px #000c,0 0 0 6px #a999f744}
+.chat-fab:focus-visible{outline:3px solid #fff;outline-offset:3px}
+.chat-fab-dot{position:absolute;right:2px;bottom:2px;width:14px;height:14px;border-radius:50%;background:#3ddc97;border:2.5px solid #090b11}
+.chat-widget{position:fixed;right:24px;bottom:96px;z-index:60;width:min(400px,calc(100vw - 32px));height:min(640px,calc(100vh - 124px));border-radius:16px;box-shadow:0 24px 70px #000d,0 0 0 1px #3a3d4a;animation:widgetIn .18s ease;display:flex}
+.chat-widget .chat-panel{flex:1;min-height:0;border-radius:16px;width:100%}
+.chat-widget .chat-messages{max-height:none;min-height:0;padding:18px 14px;gap:14px}
+.chat-widget .chat-message{max-width:92%}
+.chat-hint{position:fixed;right:96px;bottom:34px;z-index:60;display:flex;align-items:center;max-width:250px;background:#25293a;border:1px solid #71648e;border-radius:12px 12px 4px 12px;box-shadow:0 12px 34px #0008;animation:widgetIn .25s ease}
+.chat-hint-text{border:0;background:none;color:#eee;font-size:11.5px;line-height:1.45;text-align:left;padding:11px 6px 11px 13px;cursor:pointer}
+.chat-hint-x{border:0;background:none;color:#a9afbf;padding:8px 9px;cursor:pointer;align-self:flex-start}
+.toast{right:auto;left:25px}
+@keyframes widgetIn{from{opacity:0;transform:translateY(10px) scale(.98)}to{opacity:1;transform:none}}
+@media (max-width:480px){
+  .chat-widget{right:0;bottom:0;left:0;top:0;width:100%;height:100%;border-radius:0;box-shadow:none}
+  .chat-widget .chat-panel{border-radius:0}
+  .chat-fab.is-open{display:none}
+  .chat-hint{right:88px;bottom:30px;max-width:200px}
+}
+@media (max-width:700px){
+  /* the app's own mobile bar (shown at this width) is 64px tall: sit above it, and let this assistant replace the old round AI shortcut */
+  .mobile-ai{display:none}
+  .chat-fab{bottom:80px;right:16px}
+  .chat-widget{bottom:152px;right:16px;height:min(640px,calc(100vh - 176px))}
+  .chat-hint{bottom:88px;right:88px}
+  .toast{bottom:80px}
+}
+@media (max-width:480px){.chat-widget{bottom:0;right:0;height:100%}}
+@media (prefers-reduced-motion:reduce){.chat-fab,.chat-widget,.chat-hint{animation:none;transition:none}.chat-caret{animation:none}}

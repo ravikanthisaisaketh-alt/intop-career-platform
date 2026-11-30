@@ -7,7 +7,8 @@ import { createSession, getUser, publicUser, errorResponse, authSecret, MAX_DB_I
 import { ensureSeeded, matchOpportunity } from '@/lib/opportunities';
 import { generateOtp, hashOtp, generateResetToken, hashResetToken, sendEmail, renderRegistrationOtpEmail, renderPasswordResetOtpEmail } from '@/lib/email';
 import { hashPassword, verifyPassword, dummyPasswordHash } from '@/lib/password';
-import { runChat, getChatHistory, clearChatHistory } from '@/lib/ai/chat';
+import { runChat, streamChat, getChatHistory, clearChatHistory, type ChatStream } from '@/lib/ai/chat';
+import { encodeEvent } from '@/lib/sse';
 import { AiError, ChatError, AI_HTTP } from '@/lib/ai/errors';
 import { like } from '@/lib/sql';
 import { cookies } from 'next/headers';
@@ -149,6 +150,29 @@ async function checkOtp(email: string, purpose: OtpPurpose, code: string): Promi
   // Correct code: flip "unused" to "used". Only ONE concurrent request can win this update.
   const [won] = await db.update(emailOtps).set({ consumedAt: new Date() }).where(and(eq(emailOtps.id, record.id), isNull(emailOtps.consumedAt))).returning({ id: emailOtps.id });
   return won ? 'ok' : 'invalid';
+}
+// Turn a chat stream into a live HTTP response. If the browser goes away (tab closed, Stop pressed) the stream is cancelled:
+// the provider request is aborted and the "one question at a time" lock is released.
+function sseResponse(chat: ChatStream): Response {
+  const encoder = new TextEncoder();
+  const events = chat.events[Symbol.asyncIterator]();
+  const body = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { value, done } = await events.next();
+        if (done) controller.close();
+        else controller.enqueue(encoder.encode(encodeEvent(value)));
+      } catch {
+        controller.close(); // events() never throws (it reports errors as events); this is only a last safety net
+        chat.close();
+      }
+    },
+    async cancel() {
+      await events.return?.(undefined);
+      chat.close();
+    },
+  });
+  return new Response(body, { headers: { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' } });
 }
 const guarded = (fn: (req: NextRequest) => Promise<Response>) => async (req: NextRequest): Promise<Response> => {
   try { return await fn(req); } catch (err) { return failure(req, err); }
@@ -467,6 +491,8 @@ async function handlePost(req: NextRequest) {
     return Response.json({ opportunity:item }, { status:201 });
   }
   if (root === 'assistant') {
+    // ?stream=1 answers piece by piece (text/event-stream) as the model writes it; without it the whole answer comes back as JSON.
+    if (params(req).get('stream') === '1') return sseResponse(await streamChat(user, data.message, req.signal));
     return Response.json(await runChat(user, data.message));
   }
   if (root === 'resume') {

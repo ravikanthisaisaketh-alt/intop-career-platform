@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" role="img" aria-label="INTOP assistant robot">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#9a89f5"/><stop offset="1" stop-color="#4b3a9e"/></linearGradient>
+    <linearGradient id="face" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#d9d2fa"/></linearGradient>
+  </defs>
+  <circle cx="64" cy="64" r="64" fill="url(#bg)"/>
+  <!-- antenna -->
+  <line x1="64" y1="25" x2="64" y2="40" stroke="#ece8ff" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="64" cy="20" r="6.5" fill="#ffd36e"/>
+  <circle cx="62" cy="18" r="2" fill="#fff" opacity=".8"/>
+  <!-- ears -->
+  <rect x="19" y="62" width="11" height="24" rx="5.5" fill="#cbc1f6"/>
+  <rect x="98" y="62" width="11" height="24" rx="5.5" fill="#cbc1f6"/>
+  <!-- head -->
+  <rect x="27" y="38" width="74" height="66" rx="24" fill="url(#face)"/>
+  <!-- visor -->
+  <rect x="37" y="52" width="54" height="32" rx="15" fill="#2a2150"/>
+  <!-- eyes -->
+  <ellipse cx="52" cy="68" rx="6.5" ry="8" fill="#7ff0d6"/>
+  <ellipse cx="76" cy="68" rx="6.5" ry="8" fill="#7ff0d6"/>
+  <circle cx="54.2" cy="65" r="2.2" fill="#fff"/>
+  <circle cx="78.2" cy="65" r="2.2" fill="#fff"/>
+  <!-- smile -->
+  <path d="M53 92 Q64 100 75 92" fill="none" stroke="#8b79ef" stroke-width="4.5" stroke-linecap="round"/>
+  <!-- cheeks -->
+  <circle cx="39" cy="91" r="4.2" fill="#ffb6d5" opacity=".75"/>
+  <circle cx="89" cy="91" r="4.2" fill="#ffb6d5" opacity=".75"/>
+</svg>

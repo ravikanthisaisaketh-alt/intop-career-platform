@@ -12,8 +12,18 @@ import { AiError, type AiErrorKind } from './errors';
 export type ChatTurn = { role: 'user' | 'assistant'; text: string };
 export type GenerateInput = { system: string; turns: ChatTurn[] };
 export type GenerateResult = { text: string; model: string; inputTokens?: number; outputTokens?: number; attempts: number };
+// A streamed answer: `text` yields the answer piece by piece as the model writes it (the first piece is already in hand when this
+// object is returned, so any failure BEFORE the first token is reported as a normal error, not as a broken stream).
+export type StreamResult = {
+  model: string;
+  attempts: number;
+  text: AsyncGenerator<string, void, void>;
+  usage: () => { inputTokens?: number; outputTokens?: number };
+  cancel: () => void; // stop the provider request (user pressed Stop / closed the tab)
+};
 export interface ChatProvider {
   generate(input: GenerateInput): Promise<GenerateResult>;
+  generateStream(input: GenerateInput, signal?: AbortSignal): Promise<StreamResult>;
 }
 export type GeminiConfig = {
   apiKey: string;
@@ -67,16 +77,17 @@ export class GeminiProvider implements ChatProvider {
 
   // Hedged attempts, at most 3: primary, then fallback, then the primary once more.
   // The next attempt starts as soon as the previous one FAILS, or when it is merely SLOW (no answer after hedgeMs).
-  // The first success wins and every other request is cancelled.
+  // The first success wins and the OTHER requests are cancelled (the winner keeps running: it may still be streaming).
   // Stop at once for a wrong key or a content decision (another model will not change that). The last "primary again" is
   // skipped when the primary's failure was a quota limit (429), a retired model (404) or a rejected request (400):
   // asking again would only hammer a limit or repeat a mistake.
-  generate({ system, turns }: GenerateInput): Promise<GenerateResult> {
+  // Shared by generate() (an attempt succeeds when the whole answer arrived) and generateStream() (when the FIRST TOKEN arrived).
+  private race<T>(attempt: (model: string, cancel: AbortSignal) => Promise<T>, external?: AbortSignal) {
     const fallback = this.cfg.fallbackModel && this.cfg.fallbackModel !== this.cfg.model ? this.cfg.fallbackModel : undefined;
     const plan = [this.cfg.model, ...(fallback ? [fallback] : []), this.cfg.model];
     const controllers = plan.map(() => new AbortController());
     const worthRetrying = (f?: AiError) => !f || f.kind === 'timeout' || f.kind === 'empty' || (f.kind === 'unavailable' && !/^404/.test(f.detail ?? ''));
-    return new Promise<GenerateResult>((resolve, reject) => {
+    return new Promise<{ value: T; model: string; attempts: number; abort: () => void }>((resolve, reject) => {
       const failures: AiError[] = [];
       let started = 0; // position in the plan (a skipped step still moves this on)
       let requests = 0; // requests REALLY sent: this is what we report as 'attempts'
@@ -84,17 +95,21 @@ export class GeminiProvider implements ChatProvider {
       let done = false;
       let primaryFailure: AiError | undefined;
       let hedge: ReturnType<typeof setTimeout> | undefined;
-      const finish = (fn: () => void) => { done = true; clearTimeout(hedge); controllers.forEach((c) => c.abort()); fn(); };
+      const finish = (fn: () => void, winner = -1) => { done = true; clearTimeout(hedge); controllers.forEach((c, k) => k !== winner && c.abort()); fn(); };
+      if (external) {
+        const onAbort = () => { if (!done) finish(() => reject(Object.assign(new Error('cancelled by the caller'), { name: 'AbortError' }))); };
+        if (external.aborted) onAbort(); else external.addEventListener('abort', onAbort, { once: true });
+      }
       // Start the next planned attempt. Returns false when nothing is left to try.
       const next = (): boolean => {
         const i = started;
-        if (i >= plan.length) return false;
+        if (done || i >= plan.length) return false;
         if (i === plan.length - 1 && i > 0 && !worthRetrying(primaryFailure)) { started = plan.length; return false; }
         started++;
         requests++;
         running++;
-        this.callWithShortBackoff(plan[i], system, turns, controllers[i].signal).then(
-          (out) => { if (!done) finish(() => resolve({ ...out, model: plan[i], attempts: requests })); },
+        attempt(plan[i], controllers[i].signal).then(
+          (value) => { if (!done) finish(() => resolve({ value, model: plan[i], attempts: requests, abort: () => controllers[i].abort() }), i); },
           (err) => {
             running--;
             if (done) return; // the loser of a race: cancelled on purpose, nothing to report
@@ -111,6 +126,17 @@ export class GeminiProvider implements ChatProvider {
       };
       next();
     });
+  }
+
+  async generate({ system, turns }: GenerateInput): Promise<GenerateResult> {
+    const r = await this.race((model, cancel) => this.callWithShortBackoff(model, system, turns, cancel));
+    return { ...r.value, model: r.model, attempts: r.attempts };
+  }
+
+  // Streaming: resolves as soon as the FIRST token has arrived from whichever model answers first; then keeps streaming.
+  async generateStream({ system, turns }: GenerateInput, signal?: AbortSignal): Promise<StreamResult> {
+    const r = await this.race((model, cancel) => this.openStreamWithBackoff(model, system, turns, cancel), signal);
+    return { model: r.model, attempts: r.attempts, text: r.value.text, usage: r.value.usage, cancel: r.abort };
   }
 
   // A per-minute rate limit usually clears in seconds: when Google says "retry in N s" and N is small, wait that long and
@@ -149,5 +175,60 @@ export class GeminiProvider implements ChatProvider {
       throw new AiError('empty', 'The provider returned no text', finish || undefined);
     }
     return { text, inputTokens: response.usageMetadata?.promptTokenCount, outputTokens: response.usageMetadata?.candidatesTokenCount };
+  }
+
+  private async openStreamWithBackoff(model: string, system: string, turns: ChatTurn[], cancel: AbortSignal) {
+    try {
+      return await this.openStream(model, system, turns, cancel);
+    } catch (err) {
+      const failure = classifyError(err, this.cfg.apiKey);
+      if (failure.kind !== 'rate_limited' || failure.retryAfterMs === undefined || failure.retryAfterMs > MAX_BACKOFF_MS) throw failure;
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(resolve, failure.retryAfterMs! + 250);
+        cancel.addEventListener('abort', () => { clearTimeout(timer); reject(Object.assign(new Error('aborted'), { name: 'AbortError' })); }, { once: true });
+      });
+      return await this.openStream(model, system, turns, cancel);
+    }
+  }
+
+  // Open a streamed answer and read until the FIRST piece of text, so that "no answer at all" is an ordinary error.
+  private async openStream(model: string, system: string, turns: ChatTurn[], cancel: AbortSignal) {
+    const stream = await this.client.models.generateContentStream({
+      model,
+      contents: turns.map((t) => ({ role: t.role === 'assistant' ? 'model' : 'user', parts: [{ text: t.text }] })),
+      config: {
+        systemInstruction: system,
+        maxOutputTokens: this.cfg.maxOutputTokens,
+        temperature: 0.4,
+        thinkingConfig: { thinkingBudget: this.cfg.thinkingBudget },
+        abortSignal: AbortSignal.any([AbortSignal.timeout(this.cfg.timeoutMs), cancel]),
+      },
+    });
+    const it = stream[Symbol.asyncIterator]();
+    let usage: { inputTokens?: number; outputTokens?: number } = {};
+    // Next piece of text, or null at the end. Blocked prompts/answers become 'blocked' errors, exactly as in generate().
+    const read = async (): Promise<string | null> => {
+      for (;;) {
+        const { done, value } = await it.next();
+        if (done) return null;
+        if (value.promptFeedback?.blockReason) throw new AiError('blocked', 'The prompt was blocked', String(value.promptFeedback.blockReason));
+        usage = { inputTokens: value.usageMetadata?.promptTokenCount ?? usage.inputTokens, outputTokens: value.usageMetadata?.candidatesTokenCount ?? usage.outputTokens };
+        const piece = value.text ?? '';
+        if (piece) return piece;
+        const finish = String(value.candidates?.[0]?.finishReason ?? '');
+        if (BLOCKED_FINISH.has(finish)) throw new AiError('blocked', 'The answer was blocked', finish);
+      }
+    };
+    const first = await read();
+    if (first === null) throw new AiError('empty', 'The provider returned no text');
+    async function* text(): AsyncGenerator<string, void, void> {
+      yield first as string;
+      for (;;) {
+        const piece = await read();
+        if (piece === null) return;
+        yield piece;
+      }
+    }
+    return { text: text(), usage: () => usage };
   }
 }

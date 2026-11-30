@@ -12,7 +12,7 @@ export const fakeGemini = {
     await fetch(`${base()}/__rules`, { method: "POST", body: JSON.stringify([{ action, ...opts }]) });
   },
   /** Everything the app sent to "Gemini" since the last reset. */
-  log: async (): Promise<{ model: string; path: string; hasKeyHeader: boolean; body: any }[]> => (await fetch(`${base()}/__log`)).json(),
+  log: async (): Promise<{ model: string; path: string; stream: boolean; hasKeyHeader: boolean; body: any }[]> => (await fetch(`${base()}/__log`)).json(),
   /** Shorthand: every call succeeds instantly with this text (no real API call, no cost). */
   alwaysAnswer: async (text = "Sure, here is some help.") => { await fakeGemini.rule({ type: "ok", text }); },
 };

@@ -126,3 +126,13 @@ Needs you: `npx drizzle-kit push` for `intop_dev` and Neon (new table `chat_mess
 - **Test harness:** the test server now builds into its own folder (`.next-test`), so `npm run dev` and `npm test` can run at the same time (they used to kill each other: Next.js allows one dev server per build folder). Fake-AI rules are reset before every test.
 - **The "database login" errors on your dev server were a network problem, not a code bug:** your router's DNS (192.168.29.1) answered REFUSED for the Neon hostname (public DNS resolved it fine), so the app could not find the database and login/health failed. With your approval the Wi-Fi connection "VijayGokhale_5G" now uses 1.1.1.1 / 8.8.8.8 (undo: `nmcli connection modify "VijayGokhale_5G" ipv4.dns "" ipv4.ignore-auto-dns no ipv6.dns "" ipv6.ignore-auto-dns no && nmcli device reapply wlp0s20f3`). The same flaky resolver probably caused part of the "Google is overloaded" failures seen earlier today.
 - Known gap kept as a visible TODO test: a password reset does not sign out sessions that already exist.
+
+## Update: streaming assistant, floating widget, browser tests (2026-11-30)
+
+**Done:** Phase 0, 1, 2 and 3 of the approved plan. All 13 listed bugs plus BUG-14 are fixed. The assistant streams, lives in a floating round-button widget on every page, and has a shared full-page view. Test pyramid complete: unit (48), feature (88), integration (59), regression (118), browser system tests (39). Reports: `TEST_REPORT.md`, `DEVOPS_HANDOFF.md`, `CHANGELOG.md`.
+
+**Latest results:** Vitest 313 tests: 304 passed, 0 failed, 8 opt-in skipped, 1 TODO. Playwright 39 of 39 passed. Types 0, lint 0 errors, build OK. All 31 API endpoints exercised on success and error paths (measured from the server log). Source-line coverage of the server code is NOT measurable with the tool in use (see TEST_REPORT.md section 6).
+
+**Needs you:** `npx drizzle-kit push` for `intop_dev` and for Neon (the chatbot's table `chat_messages`, 3 CHECK constraints, indexes are missing there today); restart `npm run dev`; rotate the exposed credentials; decide about deleting `src/lib/mockStore.ts`.
+
+**Not started (deferred by you):** Phases 4-7 (load testing, full security review/scans, GitHub Actions, Prometheus/ELK/Grafana).
