@@ -6,6 +6,7 @@ import { sql } from 'drizzle-orm';
 export const USER_ROLES = ['user', 'admin'] as const;
 export const APPLICATION_STATUSES = ['Saved', 'Applied', 'Assessment', 'Interview', 'Shortlisted', 'Rejected', 'Offer'] as const;
 export const OTP_PURPOSES = ['registration', 'password_reset'] as const;
+export const CHAT_ROLES = ['user', 'assistant'] as const;
 const sqlList = (values: readonly string[]) => sql.raw(values.map((v) => `'${v}'`).join(', '));
 
 export const users = pgTable('users', {
@@ -106,3 +107,16 @@ export const passwordResetTokens = pgTable('password_reset_tokens', {
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
+// One row per chat message, so the assistant remembers the conversation across turns, page reloads and devices.
+export const chatMessages = pgTable('chat_messages', {
+  id: serial('id').primaryKey(),
+  userId: integer('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  role: text('role').notNull(), // 'user' | 'assistant'
+  content: text('content').notNull(),
+  opportunityIds: integer('opportunity_ids').array().notNull().default([]), // listings the assistant was shown/mentioned
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+}, (table) => [
+  index('chat_messages_user_idx').on(table.userId, table.id),
+  check('chat_messages_role_check', sql`${table.role} in (${sqlList(CHAT_ROLES)})`),
+  check('chat_messages_content_len_check', sql`char_length(${table.content}) between 1 and 12000`),
+]);

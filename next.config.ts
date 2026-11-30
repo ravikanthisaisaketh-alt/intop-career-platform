@@ -13,7 +13,7 @@ const nextConfig: NextConfig = {
   poweredByHeader: false, // do not advertise "X-Powered-By: Next.js"
   // pdf-parse / pdfjs-dist are written for plain Node and crash when webpack bundles them (BUG-13: PDF upload failed).
   // Listing them here makes Next load them straight from node_modules.
-  serverExternalPackages: ['pdf-parse', 'pdfjs-dist'],
+  serverExternalPackages: ['pdf-parse', 'pdfjs-dist', '@google/genai'],
   async headers() {
     return [{ source: '/:path*', headers: securityHeaders }];
   },

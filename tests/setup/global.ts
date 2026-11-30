@@ -4,10 +4,12 @@ import { randomBytes } from "node:crypto";
 import { closeSync, mkdirSync, openSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import path from "node:path";
+import { startFakeGemini } from "../helpers/fakeGeminiServer";
 
 const PORT = Number(process.env.TEST_PORT ?? 3100);
 const ROOT = process.cwd();
 let server: ChildProcess | undefined;
+let fakeGemini: { url: string; stop: () => Promise<void> } | undefined;
 
 function portInUse(port: number): Promise<boolean> {
   return new Promise((resolve) => {
@@ -71,6 +73,9 @@ export async function setup() {
   const outbox = path.join(ROOT, "test-results", "email-outbox.jsonl");
   writeFileSync(outbox, "");
   process.env.TEST_EMAIL_OUTBOX = outbox;
+  // A fault-injecting proxy in front of the REAL Gemini API (forwards by default, fails on demand).
+  fakeGemini = await startFakeGemini();
+  process.env.TEST_FAKE_GEMINI_URL = fakeGemini.url;
   const logFd = openSync(path.join(ROOT, "test-results", "next-server.log"), "w");
   const nextBin = path.join(ROOT, "node_modules", "next", "dist", "bin", "next");
   server = spawn(process.execPath, [nextBin, "dev", "--webpack", "-p", String(PORT)], {
@@ -89,6 +94,9 @@ export async function setup() {
       SMTP_PASS: "",
       RESEND_API_KEY: "",
       EMAIL_CAPTURE_FILE: outbox,
+      GEMINI_BASE_URL: fakeGemini.url, // all assistant traffic goes through the proxy
+      GEMINI_TIMEOUT_MS: "20000", // generous: the real provider is sometimes slow, and real-model tests must not fail on that
+      GEMINI_HEDGE_MS: "3500",
       GOOGLE_CLIENT_ID: "",
       GOOGLE_CLIENT_SECRET: "",
       NEXT_TELEMETRY_DISABLED: "1",
@@ -101,6 +109,7 @@ export async function setup() {
 }
 
 export async function teardown() {
+  await fakeGemini?.stop();
   if (server?.pid) {
     try {
       process.kill(-server.pid, "SIGTERM"); // kill the whole process group

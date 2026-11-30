@@ -7,6 +7,9 @@ import { createSession, getUser, publicUser, errorResponse, authSecret, MAX_DB_I
 import { ensureSeeded, matchOpportunity } from '@/lib/opportunities';
 import { generateOtp, hashOtp, generateResetToken, hashResetToken, sendEmail, renderRegistrationOtpEmail, renderPasswordResetOtpEmail } from '@/lib/email';
 import { hashPassword, verifyPassword, dummyPasswordHash } from '@/lib/password';
+import { runChat, getChatHistory, clearChatHistory } from '@/lib/ai/chat';
+import { AiError, ChatError, AI_HTTP } from '@/lib/ai/errors';
+import { like } from '@/lib/sql';
 import { cookies } from 'next/headers';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createRemoteJWKSet, jwtVerify, SignJWT } from 'jose';
@@ -36,6 +39,18 @@ type PgLike = { code?: string; message?: string; cause?: unknown; name?: string 
 // Turns any unexpected error into an honest HTTP answer and logs the real cause.
 function failure(req: NextRequest, err: unknown) {
   if (err instanceof InputError) return errorResponse(err.message, err.status);
+  if (err instanceof ChatError) {
+    const res = errorResponse(err.message, err.status);
+    if (err.retryAfter) res.headers.set('Retry-After', String(err.retryAfter));
+    return res;
+  }
+  if (err instanceof AiError) {
+    // Provider details were already logged by the chat flow; the user only gets the safe message for this kind of failure.
+    const http = AI_HTTP[err.kind];
+    const res = errorResponse(http.message, http.status);
+    if (http.retryAfter) res.headers.set('Retry-After', String(http.retryAfter));
+    return res;
+  }
   // Drizzle wraps the driver error; the real Postgres error (with its SQLSTATE code) is in .cause.
   const wrapped = err as PgLike;
   const root = (wrapped?.cause ?? err) as PgLike;
@@ -126,8 +141,6 @@ const params = (req: NextRequest) => {
   }
   return p;
 };
-// Escape LIKE wildcards so a user's "%" or "_" is searched as plain text, not as a pattern (BUG-9).
-const like = (v: string) => `%${v.replace(/[\\%_]/g, '\\$&')}%`;
 const validId = (v: string | null | undefined) => { const n = Number(v); return Number.isInteger(n) && n > 0 && n <= MAX_DB_ID ? n : 0; };
 const accountSchema = z.object({ name: z.string().trim().min(2).max(100), email: z.email().max(200), password: z.string().min(8).max(100) });
 // http(s) only: a "javascript:" or "data:" link would run script when someone clicks "Apply" (BUG-8).
@@ -221,6 +234,7 @@ async function handleGet(req: NextRequest) {
   if (root === 'notifications') {
     return Response.json({ notifications: await db.select().from(notifications).where(eq(notifications.userId, user.id)).orderBy(desc(notifications.createdAt)) });
   }
+  if (root === 'assistant') return Response.json({ messages: await getChatHistory(user.id) });
   if (root === 'admin') {
     if (user.role !== 'admin') return errorResponse('Administrator access required', 403);
     const [people, items, apps] = await Promise.all([db.select().from(users), db.select().from(opportunities), db.select().from(applications)]);
@@ -428,18 +442,7 @@ async function handlePost(req: NextRequest) {
     return Response.json({ opportunity:item }, { status:201 });
   }
   if (root === 'assistant') {
-    const message = String(data.message || '').slice(0, 1000).trim();
-    if (!message) return errorResponse('Enter a message');
-    await ensureSeeded();
-    const all = await db.select().from(opportunities);
-    const words = message.toLowerCase().split(/\W+/).filter(w => w.length > 3 && !['find','help','with','what','about','show','some','looking'].includes(w));
-    const matches = all.filter(o => words.some(w => `${o.title} ${o.company} ${o.skills.join(' ')} ${o.location} ${o.type}`.toLowerCase().includes(w))).slice(0, 3);
-    let reply = '';
-    if (/resume|cv/i.test(message)) reply = 'A strong resume leads with impact. Quantify your projects, mirror relevant skills from the role description, and keep your most relevant experience near the top. Open Resume Studio for a personalized checklist.';
-    else if (/interview/i.test(message)) reply = 'For interviews, practice explaining two projects end-to-end, review core fundamentals for your target role, and prepare concise STAR stories.';
-    else if (/skill|learn|gap|career path/i.test(message)) reply = `For ${user.desiredRole || 'your target role'}, focus on one strong portfolio project and the core tools listed in roles you like. Your current skills: ${user.skills?.join(', ') || 'not added yet'}. Add skills in your profile for sharper guidance.`;
-    else reply = matches.length ? `I found ${matches.length} opportunities worth a closer look: ${matches.map(o => `${o.title} at ${o.company}`).join('; ')}. Save your favorites and I’ll help you prioritize them.` : 'Explore opportunities that align with your interests. Add your skills and career goal in your profile, then search by role, technology, or location for a more focused shortlist.';
-    return Response.json({ reply, opportunityIds:matches.map(o => o.id), provider:'INTOP guidance engine' });
+    return Response.json(await runChat(user, data.message));
   }
   if (root === 'resume') {
     const filename = String(data.filename || '').slice(0, 200);
@@ -516,6 +519,10 @@ async function handleDelete(req: NextRequest) {
   if (!user) return errorResponse('Please sign in to continue', 401);
   if (root === 'saved') {
     await db.delete(savedOpportunities).where(and(eq(savedOpportunities.opportunityId, validId(id)), eq(savedOpportunities.userId, user.id)));
+    return Response.json({ ok:true });
+  }
+  if (root === 'assistant') {
+    await clearChatHistory(user.id);
     return Response.json({ ok:true });
   }
   if (root === 'opportunities') {

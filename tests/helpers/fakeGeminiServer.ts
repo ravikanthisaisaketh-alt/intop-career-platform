@@ -1,0 +1,86 @@
+/* eslint-disable @typescript-eslint/no-explicit-any */
+import http from "node:http";
+
+// FAULT-INJECTING PROXY IN FRONT OF THE REAL GEMINI API.
+//  - Default: forwards every request to the real Gemini API unchanged ("passthrough"), so tests that need
+//    real model behaviour really call Google.
+//  - On request from a test, it answers with a scripted FAKE response instead (errors, overload, hang,
+//    empty answer, blocked prompt...). This is the only fake in the AI tests, and it exists because Google cannot be
+//    made to fail on demand. Real-API error behaviour is verified separately in tests/integration/gemini-adapter-real.test.ts.
+// It records what the app sent (model, body, whether a key header was present) so tests can inspect requests.
+// It NEVER stores the key itself.
+
+type Action =
+  | { type: "passthrough"; delayMs?: number }
+  | { type: "error"; status: number; body?: unknown; delayMs?: number }
+  | { type: "ok"; text: string; delayMs?: number }
+  | { type: "empty" }
+  | { type: "blocked" }
+  | { type: "safety_finish" }
+  | { type: "garbage" }
+  | { type: "hang" };
+type Rule = { model?: string; times?: number; action: Action };
+type Logged = { model: string; path: string; hasKeyHeader: boolean; body: any };
+
+const UPSTREAM = "https://generativelanguage.googleapis.com";
+
+export function startFakeGemini(): Promise<{ url: string; stop: () => Promise<void> }> {
+  let rules: Rule[] = [];
+  let log: Logged[] = [];
+  const open = new Set<http.ServerResponse>();
+
+  const server = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const raw = Buffer.concat(chunks);
+
+    // ---- control endpoints (used by tests) ----
+    if (req.url === "/__reset") { rules = []; log = []; res.end("ok"); return; }
+    if (req.url === "/__rules") { rules.push(...JSON.parse(raw.toString())); res.end("ok"); return; }
+    if (req.url === "/__log") { res.setHeader("content-type", "application/json"); res.end(JSON.stringify(log)); return; }
+
+    // ---- a Gemini call from the app ----
+    const model = /models\/([^:/]+)/.exec(req.url ?? "")?.[1] ?? "";
+    let body: any = {};
+    try { body = JSON.parse(raw.toString() || "{}"); } catch { /* keep {} */ }
+    log.push({ model, path: req.url ?? "", hasKeyHeader: Boolean(req.headers["x-goog-api-key"]), body });
+
+    const rule = rules.find((r) => (!r.model || r.model === model) && (r.times === undefined || r.times > 0));
+    if (rule && rule.times !== undefined) rule.times--;
+    const action: Action = rule?.action ?? { type: "passthrough" };
+    const wait = "delayMs" in action && action.delayMs ? new Promise((r) => setTimeout(r, action.delayMs)) : Promise.resolve();
+    await wait;
+
+    const json = (status: number, payload: unknown) => { res.statusCode = status; res.setHeader("content-type", "application/json"); res.end(JSON.stringify(payload)); };
+    switch (action.type) {
+      case "error": return json(action.status, action.body ?? { error: { code: action.status, message: "scripted failure", status: "UNAVAILABLE" } });
+      case "ok": return json(200, { candidates: [{ content: { role: "model", parts: [{ text: action.text }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 10, candidatesTokenCount: 5, totalTokenCount: 15 } });
+      case "empty": return json(200, { candidates: [{ content: { role: "model", parts: [] }, finishReason: "STOP" }] });
+      case "blocked": return json(200, { promptFeedback: { blockReason: "SAFETY" } });
+      case "safety_finish": return json(200, { candidates: [{ finishReason: "SAFETY" }] });
+      case "garbage": res.statusCode = 200; res.setHeader("content-type", "application/json"); res.end("<<< not json >>>"); return;
+      case "hang": open.add(res); return; // never answer; the app's timeout must save it
+      case "passthrough": {
+        try {
+          const headers: Record<string, string> = {};
+          for (const [k, v] of Object.entries(req.headers)) if (typeof v === "string" && !["host", "connection", "content-length", "accept-encoding"].includes(k)) headers[k] = v;
+          const up = await fetch(UPSTREAM + req.url, { method: req.method, headers, body: req.method === "GET" ? undefined : raw });
+          res.statusCode = up.status;
+          res.setHeader("content-type", up.headers.get("content-type") ?? "application/json");
+          res.end(Buffer.from(await up.arrayBuffer()));
+        } catch { res.statusCode = 502; res.end(JSON.stringify({ error: { code: 502, message: "proxy could not reach Google", status: "UNAVAILABLE" } })); }
+        return;
+      }
+    }
+  });
+
+  return new Promise((resolve) => {
+    server.listen(0, "127.0.0.1", () => {
+      const port = (server.address() as { port: number }).port;
+      resolve({
+        url: `http://127.0.0.1:${port}`,
+        stop: () => new Promise((done) => { for (const r of open) r.destroy(); server.closeAllConnections(); server.close(() => done()); }),
+      });
+    });
+  });
+}

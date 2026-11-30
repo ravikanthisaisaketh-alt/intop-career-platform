@@ -106,3 +106,15 @@ Needs you:
 - Accounts made before the fix with a password longer than 72 bytes must use "forgot password" once.
 
 Open (not started): BUG-10 chatbot; login rate limit; Content-Security-Policy; sessions are not revoked after a password reset; `created_at` timezone default; forgot-password timing difference.
+
+## Update: BUG-10 (the chatbot) solved. All 13 listed bugs are fixed.
+
+Latest full run: **251 tests: 243 passed, 0 failed, 8 skipped** (the 8 skipped are the opt-in real-model file; run separately with `REAL_AI=1`: all 8 passed, in two runs because Google's free tier rate-limited a burst). Type errors 0, lint errors 0, build succeeds.
+
+Chatbot facts that matter:
+- Google Gemini via `@google/genai` 3.6.1 (exact version). Primary `gemini-3.1-flash-lite`, fallback `gemini-3.6-flash`, thinking off. Up to 3 hedged attempts; a bad key or a blocked prompt stops at once; quota (429), retired model (404) and rejected requests are not retried.
+- **Free-tier quota:** `gemini-3.6-flash` allows only 20 requests/day per project (it ran out during testing; resets in ~18 h), and bursts of calls hit per-minute limits. A normal `npm test` makes ~5 real calls. `REAL_AI=1 npm test` makes ~15 more.
+- The only fake is a fault-injecting proxy in front of the real API (tests/helpers/fakeGeminiServer.ts), used to force failures. A harness bug where one test's fake rules leaked into the next file was found and fixed (reset before every test).
+- Conversation memory is stored in `chat_messages`; the UI loads it, shows listing cards and has a "New chat" button.
+
+Needs you: `npx drizzle-kit push` for `intop_dev` and Neon (new table `chat_messages`, CHECK constraints, indexes). Not browser-tested yet.
