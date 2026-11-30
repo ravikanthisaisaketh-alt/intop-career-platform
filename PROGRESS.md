@@ -40,7 +40,7 @@ Everything below is from real command output; nothing is assumed.
 
 Cause of BUG-3, 5, 12: the `try { db } catch { mock store }` fallbacks all over `route.ts`, `auth.ts` and `mockStore.ts`. Removing them needs your approval (ask before touching).
 
-## In progress / unresolved
+## In progress / unresolved (SUPERSEDED: see "Update: Phase 1 finished" at the bottom)
 
 - **Resume PDF returns 400** ("could not read this document"). DOCX works. The same `pdf-parse` call parses my fixture fine in plain Node, so the cause is inside the Next.js server (probably how the library is bundled), but I have not proven that. The route's `catch` swallows the error and the server log shows nothing. Not diagnosed further; stopped here on your instruction.
 - **Three of the 20 failures are mistakes in my tests, not app bugs, and are NOT yet fixed:**
@@ -66,3 +66,30 @@ Cause of BUG-3, 5, 12: the `try { db } catch { mock store }` fallbacks all over 
 
 - The private Postgres on port 5433 is running. Stop it: `/usr/lib/postgresql/16/bin/pg_ctl -D ~/.local/share/intop-pg16/data stop`.
 - No dev server is running. The test server is stopped after each run.
+- After a computer restart the private Postgres must be started again (`pg_ctl ... start`, see above); the data survives.
+
+## Update: Phase 1 finished (second full run, real output)
+
+88 tests: **68 passed, 20 failed**, 63 s. All 20 failures are now confirmed real app defects; none is a test mistake.
+
+- Fixed my test mistakes: OTP times are now read and written in UTC; replay tests use the real send-otp / forgot-password flow; BUG-12 is its own test; the wrong-user-session test now creates 8 real users so a fake id cannot hide.
+- **PDF resolved (BUG-13):** webpack bundles `pdfjs-dist` (the engine inside `pdf-parse`), which crashes on load with `TypeError: Object.defineProperty called on non-object`. Plain Node works. Fix for Phase 2: tell Next to load `pdf-parse`/`pdfjs-dist` natively via `serverExternalPackages` in `next.config.ts`. Found with a temporary log line that was reverted (no diff in `src/`).
+- New confirmations: a failed register's session identified a different real user (BUG-3); a used sign-up code worked a second time (BUG-5); a reset token worked twice (BUG-5); a deleted user's cookie became the hardcoded admin (BUG-12).
+- Nothing in `src/` has been changed since the first commit except by the first-commit fixes (SSL setting, drizzle config).
+- The fixes to tests in this update are not committed yet.
+
+## Update: BUG-1, BUG-3, BUG-4, BUG-5 fixed (Phase 2, part 1)
+
+Latest full run: **109 tests, 98 passed, 11 failed** (was 88 / 68 / 20). Type errors 0, lint errors 0, `npm run build` succeeds.
+Details and rejected alternatives are in CHANGELOG.md. 21 new regression tests live in `tests/regression/`; each was shown to fail on the previous code.
+
+Still failing (all belong to bugs not started): BUG-6, 7, 8, 9, 10 (x2), 11, 12, BUG-13 (PDF), HARDENING (x2).
+
+New findings while fixing (not fixed, not in anyone's list yet):
+- `created_at` columns use the database's `now()` into a timestamp WITHOUT time zone; if Postgres is not on UTC, times read back shifted (seen here as +5:30). The OTP table now sets times from the app in UTC to avoid it; the other tables still use the default.
+- Session cookies are not revoked after a password reset (JWT is stateless).
+- `AUTH_SECRET` still falls back to `DATABASE_URL` or a public string.
+- No rate limit on password login. `forgot-password` still differs in response time for known vs unknown emails.
+- Local registration now needs real SMTP or `EMAIL_CAPTURE_FILE` in `.env` (see `.env.example`). Your current `.env` has SMTP set, so registering locally sends real emails; set `EMAIL_CAPTURE_FILE=.dev-emails.jsonl` to avoid that.
+
+All of this is uncommitted.

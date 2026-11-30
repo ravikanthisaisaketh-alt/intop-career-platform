@@ -25,12 +25,16 @@ describe("AUTH + DATA INTEGRITY: what the API says must match what the database 
     }
   });
 
-  it("[BUG-3] the session cookie after register never identifies a different, real user", async () => {
-    const victim = await createUser({ email: "victim@example.test" });
+  it("[BUG-3] the session cookie after a failed register never identifies a different, real user", async () => {
+    // The fake in-memory account gets some small id. Create enough real users that ANY small id
+    // belongs to someone real, so a wrong identity cannot hide behind "that id was unused".
+    const real = [];
+    for (let i = 0; i < 8; i++) real.push(await createUser({ email: `real${i}@example.test` }));
+    const realEmails = real.map((u) => u.email);
     const r = await register("Bad\u0000Name", "attacker@example.test");
     if (r.cookie) {
       const me = await get("me", { cookie: r.cookie });
-      expect(me.json.user?.id).not.toBe(victim.id);
+      expect(realEmails).not.toContain(me.json.user?.email);
     }
   });
 

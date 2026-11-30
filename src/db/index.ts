@@ -1,3 +1,4 @@
+import "./network"; // must run before the pool is created (IPv4 preference, see file)
 import { drizzle } from "drizzle-orm/node-postgres";
 import { Pool } from "pg";
 

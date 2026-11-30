@@ -1,7 +1,7 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { post } from "../helpers/http";
 import { closeDb, q, resetDb } from "../helpers/db";
-import { createUser, loginCookie, seedOtp } from "../helpers/factories";
+import { createUser, loginCookie, requestOtp, seedOtp } from "../helpers/factories";
 
 beforeEach(resetDb);
 afterAll(closeDb);
@@ -67,10 +67,10 @@ describe("FEATURE: forgot / reset password", () => {
     expect((await post("reset-password", { body: { resetToken: json.resetToken, password: "short" } })).status).toBe(400);
   });
 
-  it("[BUG-5] a reset OTP cannot be replayed after it was used", async () => {
+  it("[BUG-5] a reset OTP cannot be replayed after it was used (real forgot-password flow)", async () => {
     const u = await createUser();
-    await seedOtp(u.email, "password_reset", "515151");
-    expect((await post("verify-reset-otp", { body: { email: u.email, otp: "515151" } })).status).toBe(200);
-    expect((await post("verify-reset-otp", { body: { email: u.email, otp: "515151" } })).status).toBe(400);
+    const code = await requestOtp("forgot-password", u.email);
+    expect((await post("verify-reset-otp", { body: { email: u.email, otp: code } })).status).toBe(200);
+    expect((await post("verify-reset-otp", { body: { email: u.email, otp: code } })).status).toBe(400);
   });
 });

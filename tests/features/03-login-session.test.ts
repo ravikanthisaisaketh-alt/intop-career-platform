@@ -57,7 +57,7 @@ describe("FEATURE: login, logout and session (me)", () => {
     expect((await get("me", { cookie: cleared.split(";")[0] })).json.user).toBeNull();
   });
 
-  it("a tampered, wrongly-signed, expired, or deleted-user cookie is rejected", async () => {
+  it("a tampered, wrongly-signed or expired cookie is rejected (and a valid forged-with-our-key one works, as control)", async () => {
     const u = await createUser();
     const good = u.cookie.split("=")[1];
     expect((await get("me", { cookie: `intop_session=${good}x` })).json.user).toBeNull(); // tampered
@@ -66,9 +66,17 @@ describe("FEATURE: login, logout and session (me)", () => {
     const expired = await forgeSession(u.id, { expires: Math.floor(Date.now() / 1000) - 60 });
     expect((await get("me", { cookie: `intop_session=${expired}` })).json.user).toBeNull(); // expired
     const valid = await forgeSession(u.id);
-    expect((await get("me", { cookie: `intop_session=${valid}` })).json.user?.id).toBe(u.id); // control: valid works
+    expect((await get("me", { cookie: `intop_session=${valid}` })).json.user?.id).toBe(u.id); // control
+  });
+
+  it("[BUG-12] a valid cookie for a user that no longer exists is rejected, and never becomes someone else (e.g. the hardcoded mock admin)", async () => {
+    const u = await createUser();
+    const valid = await forgeSession(u.id);
     await q("delete from users where id=$1", [u.id]);
-    expect((await get("me", { cookie: `intop_session=${valid}` })).json.user).toBeNull(); // user gone
+    const me = await get("me", { cookie: `intop_session=${valid}` });
+    expect(me.json.user).toBeNull();
+    // and the protected endpoints must agree
+    expect((await get("admin", { cookie: `intop_session=${valid}` })).status).toBe(401);
   });
 
   it("protected endpoints answer 401 without a session", async () => {

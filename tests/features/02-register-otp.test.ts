@@ -1,7 +1,7 @@
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { post } from "../helpers/http";
 import { closeDb, q, resetDb } from "../helpers/db";
-import { PASSWORD, createUser, seedOtp, verificationToken } from "../helpers/factories";
+import { PASSWORD, createUser, requestOtp, seedOtp, verificationToken } from "../helpers/factories";
 
 beforeEach(resetDb);
 afterAll(closeDb);
@@ -11,13 +11,15 @@ describe("FEATURE: registration with email OTP", () => {
     const r = await post("send-otp", { body: { email: "New.Person@Example.test" } });
     expect(r.status).toBe(200);
     expect(r.json.ok).toBe(true);
-    const rows = await q("select * from email_otps where email = 'new.person@example.test'");
+    const rows = await q(
+      // compare in UTC inside the database: expires_at is a naive UTC timestamp
+      "select *, extract(epoch from (expires_at - (now() at time zone 'UTC')))/60 as ttl_min from email_otps where email = 'new.person@example.test'",
+    );
     expect(rows).toHaveLength(1);
     expect(rows[0].purpose).toBe("registration");
     expect(rows[0].otp_hash).toMatch(/^[0-9a-f]{64}$/); // sha256, never the raw 6 digits
-    const ttlMin = (new Date(rows[0].expires_at).getTime() - Date.now()) / 60000;
-    expect(ttlMin).toBeGreaterThan(8);
-    expect(ttlMin).toBeLessThan(11);
+    expect(Number(rows[0].ttl_min)).toBeGreaterThan(8);
+    expect(Number(rows[0].ttl_min)).toBeLessThan(11);
   });
 
   it("[BUG-4] send-otp NEVER returns the code in the API response, even when email delivery fails", async () => {
@@ -47,11 +49,14 @@ describe("FEATURE: registration with email OTP", () => {
     expect((await post("verify-otp", { body: { email: "old@example.test", otp: "111111" } })).status).toBe(400);
   });
 
-  it("[BUG-5] a verified OTP cannot be used a second time (replay)", async () => {
-    await seedOtp("replay@example.test", "registration", "222222");
-    const first = await post("verify-otp", { body: { email: "replay@example.test", otp: "222222" } });
+  it("[BUG-5] a verified OTP cannot be used a second time (replay), using the REAL send-otp flow", async () => {
+    // Real flow on purpose: the replay hole lives in the app's in-memory copy of the code,
+    // which only exists when the code was created by send-otp (not when a test inserts a row).
+    const email = "replay@example.test";
+    const code = await requestOtp("send-otp", email);
+    const first = await post("verify-otp", { body: { email, otp: code } });
     expect(first.status).toBe(200);
-    const second = await post("verify-otp", { body: { email: "replay@example.test", otp: "222222" } });
+    const second = await post("verify-otp", { body: { email, otp: code } });
     expect(second.status).toBe(400);
   });
 

@@ -1,7 +1,7 @@
 import "dotenv/config";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { closeSync, mkdirSync, openSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import path from "node:path";
 
@@ -66,6 +66,11 @@ export async function setup() {
 
   // ---- 2) start the real app, wired ONLY to the test DB, with email/Google/AI disabled ----
   mkdirSync(path.join(ROOT, "test-results"), { recursive: true });
+  // The test server never sends real email. It writes each email to this file (see EMAIL_CAPTURE_FILE in
+  // src/lib/email.ts) and tests read the verification code from it, like a user reading an inbox.
+  const outbox = path.join(ROOT, "test-results", "email-outbox.jsonl");
+  writeFileSync(outbox, "");
+  process.env.TEST_EMAIL_OUTBOX = outbox;
   const logFd = openSync(path.join(ROOT, "test-results", "next-server.log"), "w");
   const nextBin = path.join(ROOT, "node_modules", "next", "dist", "bin", "next");
   server = spawn(process.execPath, [nextBin, "dev", "--webpack", "-p", String(PORT)], {
@@ -83,6 +88,7 @@ export async function setup() {
       SMTP_USER: "",
       SMTP_PASS: "",
       RESEND_API_KEY: "",
+      EMAIL_CAPTURE_FILE: outbox,
       GOOGLE_CLIENT_ID: "",
       GOOGLE_CLIENT_SECRET: "",
       NEXT_TELEMETRY_DISABLED: "1",

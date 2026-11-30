@@ -1,4 +1,5 @@
 import "dotenv/config";
+import "./src/db/network"; // same IPv4 preference as the app, so `drizzle-kit push` can reach Neon too
 import { defineConfig } from "drizzle-kit";
 
 // The database URL comes from the environment (.env locally, secrets in CI).

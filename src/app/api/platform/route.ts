@@ -1,18 +1,123 @@
 import { NextRequest } from 'next/server';
 import { db } from '@/db';
 import { users, opportunities, savedOpportunities, applications, notifications, emailOtps, passwordResetTokens } from '@/db/schema';
-import { and, eq, desc, ilike, or, gt, isNull } from 'drizzle-orm';
+import { and, eq, desc, ilike, or, gt, lt, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
 import bcrypt from 'bcryptjs';
 import { createSession, getUser, publicUser, errorResponse } from '@/lib/auth';
-import { ensureSeeded, matchOpportunity, demoOpportunities } from '@/lib/opportunities';
+import { ensureSeeded, matchOpportunity } from '@/lib/opportunities';
 import { generateOtp, hashOtp, generateResetToken, hashResetToken, sendEmail, renderRegistrationOtpEmail, renderPasswordResetOtpEmail } from '@/lib/email';
-import { mockUsers, mockOtps, mockSaved, mockApps, mockNotes, mockResetTokens, MockUser } from '@/lib/mockStore';
+import { mockUsers } from '@/lib/mockStore';
 import { cookies } from 'next/headers';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createRemoteJWKSet, jwtVerify, SignJWT } from 'jose';
 export const dynamic = 'force-dynamic';
-const body = async (req: NextRequest) => { try { return await req.json(); } catch { return {}; } };
+// ---- Honest failures: never report success when the database said no (BUG-3) ----
+class InputError extends Error {
+  constructor(message: string, public status = 400) { super(message); }
+}
+// Postgres cannot store a NUL character (\u0000) in text. Reject it up front with a clear 400
+// instead of letting the database fail later.
+const hasNul = (v: unknown, depth = 0): boolean => {
+  if (depth > 20) return true; // absurdly deep JSON is not a real request
+  if (typeof v === 'string') return v.includes('\u0000');
+  if (Array.isArray(v)) return v.some(x => hasNul(x, depth + 1));
+  if (v && typeof v === 'object') return Object.entries(v).some(([k, x]) => k.includes('\u0000') || hasNul(x, depth + 1));
+  return false;
+};
+// Accept only real strings from the request body (String(["x"]) would silently turn arrays/objects into text).
+const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+const body = async (req: NextRequest): Promise<Record<string, any>> => {
+  let data: unknown;
+  try { data = await req.json(); } catch { return {}; }
+  if (hasNul(data)) throw new InputError('Request contains invalid characters.');
+  return (data && typeof data === 'object' && !Array.isArray(data) ? data : {}) as Record<string, any>;
+};
+type PgLike = { code?: string; message?: string; cause?: unknown; name?: string };
+// Turns any unexpected error into an honest HTTP answer and logs the real cause.
+function failure(req: NextRequest, err: unknown) {
+  if (err instanceof InputError) return errorResponse(err.message, err.status);
+  // Drizzle wraps the driver error; the real Postgres error (with its SQLSTATE code) is in .cause.
+  const wrapped = err as PgLike;
+  const root = (wrapped?.cause ?? err) as PgLike;
+  const code = String(root?.code ?? '');
+  let status = 500;
+  let message = 'Something went wrong. Please try again.';
+  if (code === '23505') { status = 409; message = 'This record already exists.'; }
+  else if (code === '23503') { status = 409; message = 'A related record no longer exists.'; }
+  else if (['22021', '22P05', '22P02', '22001', '22003', '22007', '22008'].includes(code)) { status = 400; message = 'Some of the submitted values are not valid.'; }
+  else if (/^(08|53|57)/.test(code) || ['ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'ECONNRESET', 'EPIPE'].includes(code) || /timeout|terminated|ECONN/i.test(String(root?.message ?? ''))) { status = 503; message = 'The service is temporarily unavailable. Please try again shortly.'; }
+  // Log the cause only. A raw Drizzle message contains the SQL parameters (names, password hashes), so never log that.
+  const safeMessage = wrapped?.name === 'DrizzleQueryError' && !wrapped.cause ? 'database query failed' : String(root?.message ?? 'unknown error');
+  console.error(JSON.stringify({ level: 'error', event: 'api_error', method: req.method, path: req.nextUrl.pathname, resource: req.nextUrl.searchParams.get('resource'), status, code: code || undefined, error: safeMessage.slice(0, 200) }));
+  const res = errorResponse(message, status);
+  if (status === 503) res.headers.set('Retry-After', '5');
+  return res;
+}
+// Email delivery failed. Log what went wrong, never the one-time code and never the recipient (BUG-4).
+const logEmailFailure = (flow: string, err: unknown) => {
+  const e = err as { code?: string; name?: string; message?: string };
+  console.error(JSON.stringify({ level: 'error', event: 'email_send_failed', flow, code: e?.code ?? e?.name ?? 'unknown', error: String(e?.message ?? '').slice(0, 150) }));
+};
+// ---- One-time codes (OTP): short-lived, single-use, attempt-limited, DB is the only source of truth (BUG-5) ----
+const OTP_TTL_MS = 10 * 60 * 1000;
+const MAX_OTP_ATTEMPTS = 5;          // wrong guesses allowed per code, then the code is burned
+const OTP_COOLDOWN_MS = 60 * 1000;   // minimum gap between two codes for the same email + purpose
+const MAX_OTPS_PER_HOUR = 5;         // codes per email + purpose per hour (stops email-bombing / guess farming)
+const RESET_TOKEN_TTL_MS = 15 * 60 * 1000;
+type OtpPurpose = 'registration' | 'password_reset';
+const sameHash = (a: string, b: string) => {
+  const x = Buffer.from(a, 'hex'), y = Buffer.from(b, 'hex');
+  return x.length === y.length && timingSafeEqual(x, y); // constant-time compare
+};
+// Is this email asking for codes too fast?
+async function otpThrottle(email: string, purpose: OtpPurpose): Promise<'ok' | 'wait' | 'limit'> {
+  const hourAgo = new Date(Date.now() - 60 * 60 * 1000);
+  const recent = await db.select({ createdAt: emailOtps.createdAt }).from(emailOtps)
+    .where(and(eq(emailOtps.email, email), eq(emailOtps.purpose, purpose), gt(emailOtps.createdAt, hourAgo)))
+    .orderBy(desc(emailOtps.createdAt));
+  if (recent.length >= MAX_OTPS_PER_HOUR) return 'limit';
+  if (recent[0] && Date.now() - recent[0].createdAt.getTime() < OTP_COOLDOWN_MS) return 'wait';
+  return 'ok';
+}
+const throttledResponse = (why: 'wait' | 'limit') => {
+  const res = errorResponse(why === 'wait' ? 'Please wait a minute before requesting another code.' : 'Too many codes requested. Please try again in an hour.', 429);
+  res.headers.set('Retry-After', why === 'wait' ? '60' : '3600');
+  return res;
+};
+// Create a new code. Older unused codes for the same email + purpose stop working.
+async function issueOtp(email: string, purpose: OtpPurpose) {
+  const otp = generateOtp();
+  const [row] = await db.transaction(async (tx) => {
+    await tx.update(emailOtps).set({ consumedAt: new Date() }).where(and(eq(emailOtps.email, email), eq(emailOtps.purpose, purpose), isNull(emailOtps.consumedAt)));
+    // createdAt is set from JS (UTC) on purpose: the column default uses the database's local timezone.
+    return tx.insert(emailOtps).values({ email, purpose, otpHash: hashOtp(otp), expiresAt: new Date(Date.now() + OTP_TTL_MS), createdAt: new Date(), attempts: 0 }).returning({ id: emailOtps.id });
+  });
+  return { otp, id: row.id };
+}
+// Check a guess. 'ok' only once per code, ever, even if two requests arrive at the same instant.
+async function checkOtp(email: string, purpose: OtpPurpose, code: string): Promise<'ok' | 'invalid' | 'locked'> {
+  if (!/^\d{6}$/.test(code)) return 'invalid';
+  const [record] = await db.select().from(emailOtps)
+    .where(and(eq(emailOtps.email, email), eq(emailOtps.purpose, purpose), isNull(emailOtps.consumedAt)))
+    .orderBy(desc(emailOtps.createdAt)).limit(1);
+  if (!record || new Date() > record.expiresAt) return 'invalid';
+  // Take one attempt atomically BEFORE comparing, so parallel guesses cannot exceed the limit.
+  const [taken] = await db.update(emailOtps).set({ attempts: sql`${emailOtps.attempts} + 1` })
+    .where(and(eq(emailOtps.id, record.id), isNull(emailOtps.consumedAt), lt(emailOtps.attempts, MAX_OTP_ATTEMPTS)))
+    .returning({ attempts: emailOtps.attempts });
+  if (!taken) return 'locked';
+  if (!sameHash(hashOtp(code), record.otpHash)) {
+    if (taken.attempts >= MAX_OTP_ATTEMPTS) await db.update(emailOtps).set({ consumedAt: new Date() }).where(eq(emailOtps.id, record.id)); // burn it
+    return 'invalid';
+  }
+  // Correct code: flip "unused" to "used". Only ONE concurrent request can win this update.
+  const [won] = await db.update(emailOtps).set({ consumedAt: new Date() }).where(and(eq(emailOtps.id, record.id), isNull(emailOtps.consumedAt))).returning({ id: emailOtps.id });
+  return won ? 'ok' : 'invalid';
+}
+const guarded = (fn: (req: NextRequest) => Promise<Response>) => async (req: NextRequest): Promise<Response> => {
+  try { return await fn(req); } catch (err) { return failure(req, err); }
+};
 const params = (req: NextRequest) => {
   const p = new URLSearchParams(req.nextUrl.searchParams);
   const parts = req.nextUrl.pathname.split('/').filter(Boolean);
@@ -27,7 +132,7 @@ const accountSchema = z.object({ name: z.string().trim().min(2).max(100), email:
 const opportunitySchema = z.object({ title:z.string().min(3), company:z.string().min(2), type:z.string().min(2), description:z.string().min(10), location:z.string().min(2), mode:z.string().min(2), salary:z.string().min(1), skills:z.array(z.string()).default([]), experience:z.string().default('Fresher'), deadline:z.coerce.date(), applicationUrl:z.url(), source:z.string().default('Company careers'), responsibilities:z.string().default(''), requirements:z.string().default(''), eligibility:z.string().default(''), verified:z.boolean().default(true), featured:z.boolean().default(false) });
 const statuses = ['Saved','Applied','Assessment','Interview','Shortlisted','Rejected','Offer'];
 const publicOrigin = (req: NextRequest) => process.env.APP_URL?.replace(/\/$/, '') || `${req.headers.get('x-forwarded-proto') || (process.env.NODE_ENV === 'production' ? 'https' : 'http')}://${req.headers.get('x-forwarded-host') || req.headers.get('host') || req.nextUrl.host}`;
-export async function GET(req: NextRequest) {
+async function handleGet(req: NextRequest) {
   const p = params(req), root = p.get('resource'), id = p.get('id');
   if (root === 'google') {
     if (!process.env.GOOGLE_CLIENT_ID || !process.env.GOOGLE_CLIENT_SECRET) return Response.redirect(new URL('/?authError=Google%20sign-in%20is%20not%20configured%20on%20this%20deployment', publicOrigin(req)));
@@ -68,172 +173,80 @@ export async function GET(req: NextRequest) {
   const user = await getUser();
   if (root === 'me') return Response.json({ user: user ? publicUser(user) : null, googleEnabled:!!(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET) });
   if (root === 'opportunities') {
-    try {
-      await ensureSeeded();
-      if (id) {
-        const [item] = await db.select().from(opportunities).where(eq(opportunities.id, validId(id))).limit(1);
-        return item ? Response.json({ opportunity: item, match: matchOpportunity(item, user) }) : errorResponse('Opportunity not found', 404);
-      }
-      const search = p.get('search')?.trim(), type = p.get('type'), location = p.get('location'), mode = p.get('mode');
-      const conditions = [];
-      if (search) conditions.push(or(ilike(opportunities.title, `%${search}%`), ilike(opportunities.company, `%${search}%`), ilike(opportunities.location, `%${search}%`), ilike(opportunities.description, `%${search}%`))!);
-      if (type && type !== 'All') conditions.push(eq(opportunities.type, type));
-      if (location && location !== 'All') conditions.push(ilike(opportunities.location, `%${location}%`));
-      if (mode && mode !== 'All') conditions.push(eq(opportunities.mode, mode));
-      const rows = await db.select().from(opportunities).where(conditions.length ? and(...conditions) : undefined).orderBy(desc(opportunities.featured), desc(opportunities.createdAt));
-      const skillSearch = search?.toLowerCase();
-      const allRows = skillSearch && rows.length === 0 ? await db.select().from(opportunities).orderBy(desc(opportunities.createdAt)) : rows;
-      const filtered = skillSearch && rows.length === 0 ? allRows.filter(o => o.skills.some(s => s.toLowerCase().includes(skillSearch))) : rows;
-      return Response.json({ opportunities: filtered.map(o => ({ ...o, match: matchOpportunity(o, user) })) });
-    } catch {
-      const items = demoOpportunities.map((o, idx) => ({ ...o, id: idx + 1, verified: true, createdAt: new Date().toISOString() }));
-      if (id) {
-        const found = items.find(o => o.id === validId(id));
-        return found ? Response.json({ opportunity: found, match: 88 }) : errorResponse('Opportunity not found', 404);
-      }
-      return Response.json({ opportunities: items.map(o => ({ ...o, match: matchOpportunity(o as any, user) })) });
+    await ensureSeeded();
+    if (id) {
+      const [item] = await db.select().from(opportunities).where(eq(opportunities.id, validId(id))).limit(1);
+      return item ? Response.json({ opportunity: item, match: matchOpportunity(item, user) }) : errorResponse('Opportunity not found', 404);
     }
+    const search = p.get('search')?.trim(), type = p.get('type'), location = p.get('location'), mode = p.get('mode');
+    const conditions = [];
+    if (search) conditions.push(or(ilike(opportunities.title, `%${search}%`), ilike(opportunities.company, `%${search}%`), ilike(opportunities.location, `%${search}%`), ilike(opportunities.description, `%${search}%`))!);
+    if (type && type !== 'All') conditions.push(eq(opportunities.type, type));
+    if (location && location !== 'All') conditions.push(ilike(opportunities.location, `%${location}%`));
+    if (mode && mode !== 'All') conditions.push(eq(opportunities.mode, mode));
+    const rows = await db.select().from(opportunities).where(conditions.length ? and(...conditions) : undefined).orderBy(desc(opportunities.featured), desc(opportunities.createdAt));
+    const skillSearch = search?.toLowerCase();
+    const allRows = skillSearch && rows.length === 0 ? await db.select().from(opportunities).orderBy(desc(opportunities.createdAt)) : rows;
+    const filtered = skillSearch && rows.length === 0 ? allRows.filter(o => o.skills.some(s => s.toLowerCase().includes(skillSearch))) : rows;
+    return Response.json({ opportunities: filtered.map(o => ({ ...o, match: matchOpportunity(o, user) })) });
   }
   if (!user) return errorResponse('Please sign in to continue', 401);
   if (root === 'profile') return Response.json({ user: publicUser(user) });
   if (root === 'saved') {
-    try {
-      const rows = await db.select({ id:savedOpportunities.id, opportunityId:savedOpportunities.opportunityId, notes:savedOpportunities.notes, createdAt:savedOpportunities.createdAt, opportunity:opportunities }).from(savedOpportunities).innerJoin(opportunities, eq(savedOpportunities.opportunityId, opportunities.id)).where(eq(savedOpportunities.userId, user.id)).orderBy(desc(savedOpportunities.createdAt));
-      return Response.json({ saved: rows });
-    } catch {
-      const userSaved = mockSaved.filter(s => s.userId === user.id);
-      const items = demoOpportunities.map((o, idx) => ({ ...o, id: idx + 1, verified: true, createdAt: new Date().toISOString() }));
-      const rows = userSaved.map(s => {
-        const op = items.find(o => o.id === s.opportunityId) || items[0];
-        return { ...s, opportunity: op };
-      });
-      return Response.json({ saved: rows });
-    }
+    const rows = await db.select({ id:savedOpportunities.id, opportunityId:savedOpportunities.opportunityId, notes:savedOpportunities.notes, createdAt:savedOpportunities.createdAt, opportunity:opportunities }).from(savedOpportunities).innerJoin(opportunities, eq(savedOpportunities.opportunityId, opportunities.id)).where(eq(savedOpportunities.userId, user.id)).orderBy(desc(savedOpportunities.createdAt));
+    return Response.json({ saved: rows });
   }
   if (root === 'applications') {
-    try {
-      const rows = await db.select({ id:applications.id, opportunityId:applications.opportunityId, status:applications.status, notes:applications.notes, appliedAt:applications.appliedAt, opportunity:opportunities }).from(applications).innerJoin(opportunities, eq(applications.opportunityId, opportunities.id)).where(eq(applications.userId, user.id)).orderBy(desc(applications.appliedAt));
-      return Response.json({ applications: rows });
-    } catch {
-      const userApps = mockApps.filter(a => a.userId === user.id);
-      const items = demoOpportunities.map((o, idx) => ({ ...o, id: idx + 1, verified: true, createdAt: new Date().toISOString() }));
-      const rows = userApps.map(a => {
-        const op = items.find(o => o.id === a.opportunityId) || items[0];
-        return { ...a, opportunity: op };
-      });
-      return Response.json({ applications: rows });
-    }
+    const rows = await db.select({ id:applications.id, opportunityId:applications.opportunityId, status:applications.status, notes:applications.notes, appliedAt:applications.appliedAt, opportunity:opportunities }).from(applications).innerJoin(opportunities, eq(applications.opportunityId, opportunities.id)).where(eq(applications.userId, user.id)).orderBy(desc(applications.appliedAt));
+    return Response.json({ applications: rows });
   }
   if (root === 'notifications') {
-    try {
-      return Response.json({ notifications: await db.select().from(notifications).where(eq(notifications.userId, user.id)).orderBy(desc(notifications.createdAt)) });
-    } catch {
-      const userNotes = mockNotes.filter(n => n.userId === user.id);
-      return Response.json({ notifications: userNotes });
-    }
+    return Response.json({ notifications: await db.select().from(notifications).where(eq(notifications.userId, user.id)).orderBy(desc(notifications.createdAt)) });
   }
   if (root === 'admin') {
     if (user.role !== 'admin') return errorResponse('Administrator access required', 403);
-    try {
-      const [people, items, apps] = await Promise.all([db.select().from(users), db.select().from(opportunities), db.select().from(applications)]);
-      return Response.json({ users: people.map(publicUser), opportunities: items, applications: apps });
-    } catch {
-      const items = demoOpportunities.map((o, idx) => ({ ...o, id: idx + 1, verified: true, createdAt: new Date().toISOString() }));
-      return Response.json({ users: mockUsers.map(publicUser), opportunities: items, applications: mockApps });
-    }
+    const [people, items, apps] = await Promise.all([db.select().from(users), db.select().from(opportunities), db.select().from(applications)]);
+    return Response.json({ users: people.map(publicUser), opportunities: items, applications: apps });
   }
   return errorResponse('Not found', 404);
 }
-export async function POST(req: NextRequest) {
+async function handlePost(req: NextRequest) {
   const root = params(req).get('resource'), data = await body(req);
   // 1. Send OTP for Registration
   if (root === 'send-otp' || root === 'register-send-otp') {
-    const emailRaw = String(data.email || '').trim().toLowerCase();
-    const emailParsed = z.email().safeParse(emailRaw);
+    const emailRaw = str(data.email).trim().toLowerCase();
+    const emailParsed = z.email().max(200).safeParse(emailRaw);
     if (!emailParsed.success) return errorResponse('Please enter a valid email address.');
     const email = emailParsed.data;
 
-    // Check if user already exists
-    let existingUser = false;
-    try {
-      const [existing] = await db.select({ id: users.id }).from(users).where(eq(users.email, email)).limit(1);
-      if (existing) existingUser = true;
-    } catch {
-      existingUser = mockUsers.some(u => u.email.toLowerCase() === email);
-    }
-    if (existingUser) return errorResponse('An account with this email already exists. Please log in.', 409);
+    const [existing] = await db.select({ id: users.id }).from(users).where(eq(users.email, email)).limit(1);
+    if (existing) return errorResponse('An account with this email already exists. Please log in.', 409);
 
-    // Generate secure 6-digit OTP
-    const otp = generateOtp();
-    const otpHash = hashOtp(otp);
-    const expiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
+    const throttle = await otpThrottle(email, 'registration');
+    if (throttle !== 'ok') return throttledResponse(throttle);
 
-    // Store in mockOtps
-    const existingOtpIdx = mockOtps.findIndex(o => o.email === email && o.purpose === 'registration');
-    if (existingOtpIdx >= 0) mockOtps.splice(existingOtpIdx, 1);
-    mockOtps.push({ email, purpose: 'registration', otp, otpHash, expiresAt, attempts: 0 });
-
-    // Try saving in DB if available
-    try {
-      await db.update(emailOtps).set({ consumedAt: new Date() }).where(and(eq(emailOtps.email, email), eq(emailOtps.purpose, 'registration'), isNull(emailOtps.consumedAt)));
-      await db.insert(emailOtps).values({ email, purpose: 'registration', otpHash, expiresAt, attempts: 0 });
-    } catch {}
-
-    // Send email
-    let sentViaSmtp = false;
-    console.log(`[INTOP Verification OTP] ${otp} (sent to ${email})`);
+    const { otp, id } = await issueOtp(email, 'registration');
+    // The code is delivered ONLY by email: never returned in the response, never logged (BUG-4).
     try {
       const emailContent = renderRegistrationOtpEmail(otp);
-      await sendEmail({
-        to: email,
-        subject: emailContent.subject,
-        html: emailContent.html,
-        text: emailContent.text,
-      });
-      sentViaSmtp = true;
-    } catch {
-      // SMTP not reachable or failed in this network
+      await sendEmail({ to: email, subject: emailContent.subject, html: emailContent.html, text: emailContent.text });
+    } catch (err) {
+      await db.delete(emailOtps).where(eq(emailOtps.id, id)); // nobody received it, so it must not count against the user
+      logEmailFailure('send-otp', err);
+      return errorResponse('We could not send the verification email right now. Please try again in a few minutes.', 503);
     }
-
-    const message = sentViaSmtp
-      ? 'Verification code sent to your email.'
-      : `Verification code generated! Code: ${otp}`;
-
-    return Response.json({ ok: true, message });
+    return Response.json({ ok: true, message: 'Verification code sent to your email.' });
   }
 
   // 2. Verify OTP for Registration
   if (root === 'verify-otp' || root === 'register-verify-otp') {
-    const emailRaw = String(data.email || '').trim().toLowerCase();
-    const otpRaw = String(data.otp || '').trim();
+    const emailRaw = str(data.email).trim().toLowerCase();
+    const otpRaw = str(data.otp).trim();
     if (!emailRaw || !otpRaw) return errorResponse('Email and OTP are required.');
 
-    let isValid = false;
-    try {
-      const [record] = await db.select()
-        .from(emailOtps)
-        .where(and(eq(emailOtps.email, emailRaw), eq(emailOtps.purpose, 'registration'), isNull(emailOtps.consumedAt)))
-        .orderBy(desc(emailOtps.createdAt))
-        .limit(1);
-
-      if (record && new Date() <= record.expiresAt && hashOtp(otpRaw) === record.otpHash) {
-        await db.update(emailOtps).set({ consumedAt: new Date() }).where(eq(emailOtps.id, record.id));
-        isValid = true;
-      }
-    } catch {}
-
-    if (!isValid) {
-      const mockRecord = mockOtps.find(o => o.email === emailRaw && o.purpose === 'registration');
-      if (mockRecord && new Date() <= mockRecord.expiresAt && (mockRecord.otp === otpRaw || mockRecord.otpHash === hashOtp(otpRaw))) {
-        isValid = true;
-        const idx = mockOtps.indexOf(mockRecord);
-        if (idx >= 0) mockOtps.splice(idx, 1);
-      }
-    }
-
-    if (!isValid) {
-      return errorResponse('Invalid or expired verification code. Please check the code and try again.', 400);
-    }
+    const outcome = await checkOtp(emailRaw, 'registration', otpRaw);
+    if (outcome === 'locked') return errorResponse('Too many incorrect attempts. Please request a new code.', 429);
+    if (outcome !== 'ok') return errorResponse('Invalid or expired verification code. Please check the code and try again.', 400);
 
     const regSecret = new TextEncoder().encode(process.env.AUTH_SECRET || process.env.DATABASE_URL || 'development-only-change-me');
     const verificationToken = await new SignJWT({ email: emailRaw, purpose: 'registration_verified' })
@@ -265,167 +278,64 @@ export async function POST(req: NextRequest) {
     }
 
     const passwordHash = await bcrypt.hash(parsed.data.password, 12);
-    let createdUser: any = null;
-
-    try {
-      const [existing] = await db.select({ id: users.id }).from(users).where(eq(users.email, email)).limit(1);
-      if (existing) return errorResponse('An account with this email already exists', 409);
-
-      const [user] = await db.insert(users).values({
-        name: parsed.data.name,
-        email,
-        passwordHash,
-      }).returning();
-      createdUser = user;
-      await db.insert(notifications).values({
+    const createdUser = await db.transaction(async (tx) => {
+      const [existing] = await tx.select({ id: users.id }).from(users).where(eq(users.email, email)).limit(1);
+      if (existing) throw new InputError('An account with this email already exists', 409);
+      const [user] = await tx.insert(users).values({ name: parsed.data.name, email, passwordHash }).returning();
+      await tx.insert(notifications).values({
         userId: user.id,
         title: 'Welcome to INTOP',
         message: 'Your next chapter starts here. Complete your profile to unlock better matches.',
       });
-    } catch {
-      if (mockUsers.some(u => u.email.toLowerCase() === email)) {
-        return errorResponse('An account with this email already exists', 409);
-      }
-      const newMockUser: MockUser = {
-        id: mockUsers.length + 1,
-        name: parsed.data.name,
-        email,
-        passwordHash,
-        role: 'user',
-        college: '',
-        degree: '',
-        branch: '',
-        graduationYear: 2027,
-        desiredRole: '',
-        domain: '',
-        skills: [],
-        interests: [],
-        location: '',
-        workMode: 'Remote',
-        experience: 'Fresher',
-        salaryPreference: 0,
-        opportunityTypes: ['Internship', 'Job'],
-        resumeName: '',
-        onboardingComplete: false,
-        createdAt: new Date(),
-      };
-      mockUsers.push(newMockUser);
-      mockNotes.push({
-        id: mockNotes.length + 1,
-        userId: newMockUser.id,
-        title: 'Welcome to INTOP',
-        message: 'Your next chapter starts here. Complete your profile to unlock better matches.',
-        read: false,
-        createdAt: new Date().toISOString(),
-      });
-      createdUser = newMockUser;
-    }
-
+      return user;
+    });
+    // A concurrent duplicate sign-up loses at the UNIQUE(email) constraint -> 23505 -> honest 409 via failure().
     await createSession(createdUser.id);
     return Response.json({ user: publicUser(createdUser) }, { status: 201 });
   }
 
   // 4. Forgot Password - Send OTP
   if (root === 'forgot-password') {
-    const emailRaw = String(data.email || '').trim().toLowerCase();
-    const emailParsed = z.email().safeParse(emailRaw);
+    const emailRaw = str(data.email).trim().toLowerCase();
+    const emailParsed = z.email().max(200).safeParse(emailRaw);
     if (!emailParsed.success) return errorResponse('Please enter a valid email address.');
     const email = emailParsed.data;
 
-    let userFound: any = null;
-    try {
-      const [user] = await db.select().from(users).where(eq(users.email, email)).limit(1);
-      if (user) userFound = user;
-    } catch {
-      userFound = mockUsers.find(u => u.email.toLowerCase() === email);
-    }
-
-    let codeForDev = '';
-    if (userFound) {
-      const otp = generateOtp();
-      const otpHash = hashOtp(otp);
-      const expiresAt = new Date(Date.now() + 10 * 60 * 1000); // 10 minutes
-      console.log(`[INTOP Password Reset OTP] ${otp} (for ${email})`);
-      codeForDev = otp;
-
-      const existingOtpIdx = mockOtps.findIndex(o => o.email === email && o.purpose === 'password_reset');
-      if (existingOtpIdx >= 0) mockOtps.splice(existingOtpIdx, 1);
-      mockOtps.push({ email, purpose: 'password_reset', otp, otpHash, expiresAt, attempts: 0 });
-
-      try {
-        await db.update(emailOtps).set({ consumedAt: new Date() }).where(and(eq(emailOtps.email, email), eq(emailOtps.purpose, 'password_reset'), isNull(emailOtps.consumedAt)));
-        await db.insert(emailOtps).values({ email, purpose: 'password_reset', otpHash, expiresAt, attempts: 0 });
-      } catch {}
-
+    const [userFound] = await db.select({ id: users.id }).from(users).where(eq(users.email, email)).limit(1);
+    // Unknown emails, throttled requests and delivery failures all get the SAME answer below,
+    // so an attacker cannot learn which accounts exist.
+    if (userFound && (await otpThrottle(email, 'password_reset')) === 'ok') {
+      const { otp, id } = await issueOtp(email, 'password_reset');
       try {
         const emailContent = renderPasswordResetOtpEmail(otp);
-        await sendEmail({
-          to: email,
-          subject: emailContent.subject,
-          html: emailContent.html,
-          text: emailContent.text,
-        });
-        codeForDev = '';
-      } catch {}
+        await sendEmail({ to: email, subject: emailContent.subject, html: emailContent.html, text: emailContent.text });
+      } catch (err) {
+        await db.delete(emailOtps).where(eq(emailOtps.id, id));
+        logEmailFailure('forgot-password', err);
+      }
     }
 
-    const msg = codeForDev
-      ? `Verification code generated! Code: ${codeForDev}`
-      : 'If an account exists with this email, a verification code has been sent.';
-
-    return Response.json({ ok: true, message: msg });
+    return Response.json({ ok: true, message: 'If an account exists with this email, a verification code has been sent.' });
   }
 
   // 5. Verify Password Reset OTP
   if (root === 'verify-reset-otp') {
-    const emailRaw = String(data.email || '').trim().toLowerCase();
-    const otpRaw = String(data.otp || '').trim();
+    const emailRaw = str(data.email).trim().toLowerCase();
+    const otpRaw = str(data.otp).trim();
     if (!emailRaw || !otpRaw) return errorResponse('Email and OTP are required.');
 
-    let isValid = false;
-    let userId = 0;
-
-    try {
-      const [record] = await db.select()
-        .from(emailOtps)
-        .where(and(eq(emailOtps.email, emailRaw), eq(emailOtps.purpose, 'password_reset'), isNull(emailOtps.consumedAt)))
-        .orderBy(desc(emailOtps.createdAt))
-        .limit(1);
-
-      if (record && new Date() <= record.expiresAt && hashOtp(otpRaw) === record.otpHash) {
-        await db.update(emailOtps).set({ consumedAt: new Date() }).where(eq(emailOtps.id, record.id));
-        const [user] = await db.select({ id: users.id }).from(users).where(eq(users.email, emailRaw)).limit(1);
-        if (user) {
-          userId = user.id;
-          isValid = true;
-        }
-      }
-    } catch {}
-
-    if (!isValid) {
-      const mockRecord = mockOtps.find(o => o.email === emailRaw && o.purpose === 'password_reset');
-      if (mockRecord && new Date() <= mockRecord.expiresAt && (mockRecord.otp === otpRaw || mockRecord.otpHash === hashOtp(otpRaw))) {
-        const user = mockUsers.find(u => u.email.toLowerCase() === emailRaw);
-        if (user) {
-          userId = user.id;
-          isValid = true;
-          const idx = mockOtps.indexOf(mockRecord);
-          if (idx >= 0) mockOtps.splice(idx, 1);
-        }
-      }
-    }
-
-    if (!isValid) return errorResponse('Invalid or expired code. Please request a new code.');
+    const outcome = await checkOtp(emailRaw, 'password_reset', otpRaw);
+    if (outcome === 'locked') return errorResponse('Too many incorrect attempts. Please request a new code.', 429);
+    const [user] = outcome === 'ok' ? await db.select({ id: users.id }).from(users).where(eq(users.email, emailRaw)).limit(1) : [];
+    if (!user) return errorResponse('Invalid or expired code. Please request a new code.');
 
     const resetToken = generateResetToken();
     const tokenHash = hashResetToken(resetToken);
-    const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
-
-    mockResetTokens.push({ userId, token: resetToken, tokenHash, expiresAt });
-    try {
-      await db.update(passwordResetTokens).set({ usedAt: new Date() }).where(and(eq(passwordResetTokens.userId, userId), isNull(passwordResetTokens.usedAt)));
-      await db.insert(passwordResetTokens).values({ userId, tokenHash, expiresAt });
-    } catch {}
+    await db.transaction(async (tx) => {
+      // Only the newest reset token is valid.
+      await tx.update(passwordResetTokens).set({ usedAt: new Date() }).where(and(eq(passwordResetTokens.userId, user.id), isNull(passwordResetTokens.usedAt)));
+      await tx.insert(passwordResetTokens).values({ userId: user.id, tokenHash, expiresAt: new Date(Date.now() + RESET_TOKEN_TTL_MS) });
+    });
 
     return Response.json({ ok: true, resetToken, message: 'Code verified. You can now set your new password.' });
   }
@@ -433,36 +343,22 @@ export async function POST(req: NextRequest) {
   // 6. Reset Password with verified reset token
   if (root === 'reset-password') {
     const resetToken = String(data.resetToken || '').trim();
-    const newPassword = String(data.password || '');
     if (!resetToken) return errorResponse('Missing reset authorization token. Please verify your OTP again.', 403);
-    if (newPassword.length < 8) return errorResponse('Password must be at least 8 characters.');
+    const password = accountSchema.shape.password.safeParse(String(data.password ?? ''));
+    if (!password.success) return errorResponse('Password must be between 8 and 100 characters.');
 
     const tokenHash = hashResetToken(resetToken);
-    let userId = 0;
-
-    try {
-      const [tokenRecord] = await db.select().from(passwordResetTokens).where(and(eq(passwordResetTokens.tokenHash, tokenHash), isNull(passwordResetTokens.usedAt))).limit(1);
-      if (tokenRecord && new Date() <= tokenRecord.expiresAt) {
-        userId = tokenRecord.userId;
-        const newPasswordHash = await bcrypt.hash(newPassword, 12);
-        await db.update(users).set({ passwordHash: newPasswordHash }).where(eq(users.id, userId));
-        await db.update(passwordResetTokens).set({ usedAt: new Date() }).where(eq(passwordResetTokens.id, tokenRecord.id));
-      }
-    } catch {}
-
-    if (!userId) {
-      const mockRecord = mockResetTokens.find(r => r.token === resetToken || r.tokenHash === tokenHash);
-      if (mockRecord && new Date() <= mockRecord.expiresAt) {
-        userId = mockRecord.userId;
-        const user = mockUsers.find(u => u.id === userId);
-        if (user) {
-          user.passwordHash = await bcrypt.hash(newPassword, 12);
-        }
-        const idx = mockResetTokens.indexOf(mockRecord);
-        if (idx >= 0) mockResetTokens.splice(idx, 1);
-      }
-    }
-
+    const newPasswordHash = await bcrypt.hash(password.data, 12);
+    // Use the token and change the password in ONE transaction. The token can be spent exactly once,
+    // even when two requests arrive together, and it is not spent if the password update fails.
+    const userId = await db.transaction(async (tx) => {
+      const [spent] = await tx.update(passwordResetTokens).set({ usedAt: new Date() })
+        .where(and(eq(passwordResetTokens.tokenHash, tokenHash), isNull(passwordResetTokens.usedAt), gt(passwordResetTokens.expiresAt, new Date())))
+        .returning({ userId: passwordResetTokens.userId });
+      if (!spent) return 0;
+      await tx.update(users).set({ passwordHash: newPasswordHash }).where(eq(users.id, spent.userId));
+      return spent.userId;
+    });
     if (!userId) return errorResponse('Reset authorization expired or already used. Please request a new code.', 403);
 
     return Response.json({ ok: true, message: 'Password has been reset successfully. Please log in with your new password.' });
@@ -497,34 +393,22 @@ export async function POST(req: NextRequest) {
 
   if (root === 'saved') {
     const opportunityId = validId(String(data.opportunityId));
-    try {
-      const [op] = await db.select({id:opportunities.id}).from(opportunities).where(eq(opportunities.id, opportunityId)).limit(1);
-      if (!op) return errorResponse('Opportunity not found', 404);
-      await db.insert(savedOpportunities).values({ userId:user.id, opportunityId }).onConflictDoNothing();
-    } catch {
-      if (!mockSaved.some(s => s.userId === user.id && s.opportunityId === opportunityId)) {
-        mockSaved.push({ id: mockSaved.length + 1, userId: user.id, opportunityId, notes: '', createdAt: new Date().toISOString() });
-      }
-    }
+    const [op] = await db.select({id:opportunities.id}).from(opportunities).where(eq(opportunities.id, opportunityId)).limit(1);
+    if (!op) return errorResponse('Opportunity not found', 404);
+    await db.insert(savedOpportunities).values({ userId:user.id, opportunityId }).onConflictDoNothing();
     return Response.json({ ok:true });
   }
 
   if (root === 'applications') {
     const opportunityId = validId(String(data.opportunityId));
     const status = statuses.includes(data.status) ? data.status : 'Applied';
-    try {
-      const [op] = await db.select({id:opportunities.id, title:opportunities.title}).from(opportunities).where(eq(opportunities.id, opportunityId)).limit(1);
-      if (!op) return errorResponse('Opportunity not found', 404);
-      await db.insert(applications).values({ userId:user.id, opportunityId, status }).onConflictDoUpdate({ target:[applications.userId, applications.opportunityId], set:{ status } });
-      await db.insert(notifications).values({ userId:user.id, title:'Application tracked', message:`${op.title} was added to your tracker.` });
-    } catch {
-      const existing = mockApps.find(a => a.userId === user.id && a.opportunityId === opportunityId);
-      if (existing) {
-        existing.status = status;
-      } else {
-        mockApps.push({ id: mockApps.length + 1, userId: user.id, opportunityId, status, notes: '', appliedAt: new Date().toISOString() });
-      }
-    }
+    const [op] = await db.select({id:opportunities.id, title:opportunities.title}).from(opportunities).where(eq(opportunities.id, opportunityId)).limit(1);
+    if (!op) return errorResponse('Opportunity not found', 404);
+    // The application and its notification are saved together or not at all.
+    await db.transaction(async (tx) => {
+      await tx.insert(applications).values({ userId:user.id, opportunityId, status }).onConflictDoUpdate({ target:[applications.userId, applications.opportunityId], set:{ status } });
+      await tx.insert(notifications).values({ userId:user.id, title:'Application tracked', message:`${op.title} was added to your tracker.` });
+    });
     return Response.json({ ok:true });
   }
   if (root === 'opportunities') {
@@ -537,13 +421,8 @@ export async function POST(req: NextRequest) {
   if (root === 'assistant') {
     const message = String(data.message || '').slice(0, 1000).trim();
     if (!message) return errorResponse('Enter a message');
-    let all: any[] = [];
-    try {
-      await ensureSeeded();
-      all = await db.select().from(opportunities);
-    } catch {
-      all = demoOpportunities.map((o, idx) => ({ ...o, id: idx + 1 }));
-    }
+    await ensureSeeded();
+    const all = await db.select().from(opportunities);
     const words = message.toLowerCase().split(/\W+/).filter(w => w.length > 3 && !['find','help','with','what','about','show','some','looking'].includes(w));
     const matches = all.filter(o => words.some(w => `${o.title} ${o.company} ${o.skills.join(' ')} ${o.location} ${o.type}`.toLowerCase().includes(w))).slice(0, 3);
     let reply = '';
@@ -585,7 +464,7 @@ export async function POST(req: NextRequest) {
   }
   return errorResponse('Not found', 404);
 }
-export async function PUT(req: NextRequest) {
+async function handlePut(req: NextRequest) {
   const root = params(req).get('resource'), id = params(req).get('id'), user = await getUser();
   if (!user) return errorResponse('Please sign in to continue', 401);
   const data = await body(req);
@@ -593,81 +472,52 @@ export async function PUT(req: NextRequest) {
     const schema = z.object({ name:z.string().min(2).max(100).optional(), college:z.string().max(150).optional(), degree:z.string().max(100).optional(), branch:z.string().max(100).optional(), graduationYear:z.coerce.number().int().min(2020).max(2045).nullable().optional(), desiredRole:z.string().max(100).optional(), domain:z.string().max(100).optional(), skills:z.array(z.string().max(50)).max(30).optional(), interests:z.array(z.string().max(50)).max(30).optional(), location:z.string().max(100).optional(), workMode:z.string().max(30).optional(), experience:z.string().max(50).optional(), salaryPreference:z.number().int().min(0).optional(), opportunityTypes:z.array(z.string()).optional(), resumeName:z.string().max(200).optional(), onboardingComplete:z.boolean().optional() });
     const parsed = schema.safeParse(data);
     if (!parsed.success) return errorResponse('Please check your profile details.');
-    try {
-      const [updated] = await db.update(users).set(parsed.data).where(eq(users.id, user.id)).returning();
-      if (updated) return Response.json({ user:publicUser(updated) });
-    } catch {}
-    const mock = mockUsers.find(u => u.id === user.id);
-    if (mock) {
-      Object.assign(mock, parsed.data);
-      return Response.json({ user:publicUser(mock) });
-    }
-    return Response.json({ user:publicUser(user) });
+    if (Object.keys(parsed.data).length === 0) return Response.json({ user:publicUser(user) });
+    const [updated] = await db.update(users).set(parsed.data).where(eq(users.id, user.id)).returning();
+    // No row means the account no longer exists (deleted since the session was issued).
+    if (!updated) return errorResponse('Account not found. Please sign in again.', 404);
+    return Response.json({ user:publicUser(updated) });
   }
   if (root === 'applications') {
     const status = String(data.status || '');
     if (!statuses.includes(status)) return errorResponse('Invalid application status');
-    try {
-      const [item] = await db.update(applications).set({ status, notes:String(data.notes ?? '').slice(0, 2000) }).where(and(eq(applications.id, validId(id)), eq(applications.userId, user.id))).returning();
-      if (item) return Response.json({ application:item });
-    } catch {}
-    const app = mockApps.find(a => a.id === validId(id) && a.userId === user.id);
-    if (app) {
-      app.status = status;
-      if (data.notes !== undefined) app.notes = String(data.notes);
-      return Response.json({ application:app });
-    }
-    return errorResponse('Application not found', 404);
+    const [item] = await db.update(applications).set({ status, notes:String(data.notes ?? '').slice(0, 2000) }).where(and(eq(applications.id, validId(id)), eq(applications.userId, user.id))).returning();
+    return item ? Response.json({ application:item }) : errorResponse('Application not found', 404);
   }
   if (root === 'saved') {
-    try {
-      const [item] = await db.update(savedOpportunities).set({ notes:String(data.notes || '').slice(0, 2000) }).where(and(eq(savedOpportunities.id, validId(id)), eq(savedOpportunities.userId, user.id))).returning();
-      if (item) return Response.json({ saved:item });
-    } catch {}
-    const item = mockSaved.find(s => s.id === validId(id) && s.userId === user.id);
-    if (item) {
-      item.notes = String(data.notes || '');
-      return Response.json({ saved:item });
-    }
-    return errorResponse('Saved item not found', 404);
+    const [item] = await db.update(savedOpportunities).set({ notes:String(data.notes || '').slice(0, 2000) }).where(and(eq(savedOpportunities.id, validId(id)), eq(savedOpportunities.userId, user.id))).returning();
+    return item ? Response.json({ saved:item }) : errorResponse('Saved item not found', 404);
   }
   if (root === 'notifications') {
-    try {
-      await db.update(notifications).set({ read:true }).where(eq(notifications.userId, user.id));
-    } catch {}
-    mockNotes.filter(n => n.userId === user.id).forEach(n => { n.read = true; });
+    await db.update(notifications).set({ read:true }).where(eq(notifications.userId, user.id));
     return Response.json({ ok:true });
   }
   if (root === 'opportunities') {
     if (user.role !== 'admin') return errorResponse('Administrator access required', 403);
     const parsed = opportunitySchema.partial().safeParse(data);
     if (!parsed.success) return errorResponse('Invalid opportunity details');
-    try {
-      const [item] = await db.update(opportunities).set(parsed.data).where(eq(opportunities.id, validId(id))).returning();
-      return item ? Response.json({ opportunity:item }) : errorResponse('Opportunity not found', 404);
-    } catch {
-      return Response.json({ ok:true });
-    }
+    if (Object.keys(parsed.data).length === 0) return errorResponse('Nothing to update');
+    const [item] = await db.update(opportunities).set(parsed.data).where(eq(opportunities.id, validId(id))).returning();
+    return item ? Response.json({ opportunity:item }) : errorResponse('Opportunity not found', 404);
   }
   return errorResponse('Not found', 404);
 }
-export async function DELETE(req: NextRequest) {
+async function handleDelete(req: NextRequest) {
   const root = params(req).get('resource'), id = params(req).get('id'), user = await getUser();
   if (!user) return errorResponse('Please sign in to continue', 401);
   if (root === 'saved') {
-    try {
-      await db.delete(savedOpportunities).where(and(eq(savedOpportunities.opportunityId, validId(id)), eq(savedOpportunities.userId, user.id)));
-    } catch {}
-    const idx = mockSaved.findIndex(s => s.opportunityId === validId(id) && s.userId === user.id);
-    if (idx >= 0) mockSaved.splice(idx, 1);
+    await db.delete(savedOpportunities).where(and(eq(savedOpportunities.opportunityId, validId(id)), eq(savedOpportunities.userId, user.id)));
     return Response.json({ ok:true });
   }
   if (root === 'opportunities') {
     if (user.role !== 'admin') return errorResponse('Administrator access required', 403);
-    try {
-      await db.delete(opportunities).where(eq(opportunities.id, validId(id)));
-    } catch {}
+    await db.delete(opportunities).where(eq(opportunities.id, validId(id)));
     return Response.json({ ok:true });
   }
   return errorResponse('Not found', 404);
 }
+
+export const GET = guarded(handleGet);
+export const POST = guarded(handlePost);
+export const PUT = guarded(handlePut);
+export const DELETE = guarded(handleDelete);

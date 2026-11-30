@@ -17,6 +17,9 @@ out/
 *.tsbuildinfo
 *.bak
 
+# captured development emails (contain verification codes)
+.dev-emails.jsonl
+
 # tests
 coverage/
 playwright-report/

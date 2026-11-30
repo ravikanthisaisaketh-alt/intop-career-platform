@@ -1,5 +1,6 @@
 import { createHash, randomInt, randomBytes } from 'node:crypto';
 import nodemailer from 'nodemailer';
+import { appendFile } from 'node:fs/promises';
 
 /**
  * Generate a cryptographically secure 6-digit OTP code as a string (100000 - 999999).
@@ -86,6 +87,15 @@ function getSmtpTransporter() {
  */
 export async function sendEmail({ to, subject, html, text }: SendEmailOptions): Promise<{ id?: string }> {
   const fromEmail = process.env.EMAIL_FROM || (process.env.SMTP_USER ? `INTOP <${process.env.SMTP_USER}>` : 'INTOP <onboarding@resend.dev>');
+
+  // 0. Development/test only: write the email to a file instead of sending it (EMAIL_CAPTURE_FILE).
+  //    Lets developers and automated tests read the verification code like an inbox, with no real email
+  //    and without ever exposing the code through the API. Ignored in production.
+  const captureFile = process.env.EMAIL_CAPTURE_FILE;
+  if (captureFile && process.env.NODE_ENV !== 'production') {
+    await appendFile(captureFile, JSON.stringify({ to, subject, text: text || html.replace(/<[^>]+>/g, ' '), at: new Date().toISOString() }) + '\n');
+    return { id: 'captured' };
+  }
 
   // 1. Prioritize Gmail / SMTP if configured
   const transporter = getSmtpTransporter();

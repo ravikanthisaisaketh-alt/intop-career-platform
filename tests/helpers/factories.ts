@@ -1,6 +1,7 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
 // Helpers that create real rows in the test DB and real sessions through the real login API.
 import bcrypt from "bcryptjs";
+import { readFileSync } from "node:fs";
 import { SignJWT } from "jose";
 import { hashOtp } from "@/lib/email";
 import { get, post } from "./http";
@@ -57,12 +58,36 @@ export function forgeSession(userId: number, opts: { secret?: string; expires?: 
 
 /** Insert a known OTP (stored hashed, exactly like the app does) so tests can complete the flow. */
 export async function seedOtp(email: string, purpose: "registration" | "password_reset", otp: string, minutesFromNow = 10) {
-  await q(`insert into email_otps (email, purpose, otp_hash, expires_at, attempts) values ($1,$2,$3,$4,0)`, [
+  // The app stores times as "timestamp without time zone" holding UTC. Write UTC explicitly,
+  // otherwise the machine's local timezone (IST here) shifts the value by hours.
+  await q(`insert into email_otps (email, purpose, otp_hash, expires_at, attempts) values ($1,$2,$3,($4::timestamptz at time zone 'UTC'),0)`, [
     email.toLowerCase(),
     purpose,
     hashOtp(otp),
-    new Date(Date.now() + minutesFromNow * 60_000),
+    new Date(Date.now() + minutesFromNow * 60_000).toISOString(),
   ]);
+}
+
+/**
+ * Ask the REAL app for an OTP through the real endpoint, then read the code from the email "outbox"
+ * the way a user reads their inbox. The API response itself never contains the code (BUG-4).
+ */
+export async function requestOtp(resource: "send-otp" | "forgot-password", email: string): Promise<string> {
+  const outbox = process.env.TEST_EMAIL_OUTBOX!;
+  const countBefore = readFileSync(outbox, "utf8").split("\n").filter(Boolean).length;
+  const r = await post(resource, { body: { email } });
+  if (r.status !== 200) throw new Error(`${resource} failed: HTTP ${r.status} ${r.text}`);
+  const mails = readFileSync(outbox, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  const mine = mails.slice(countBefore).filter((m) => m.to === email.toLowerCase());
+  if (mine.length === 0) throw new Error(`No email was sent to ${email} after calling ${resource}`);
+  const m = /\b(\d{6})\b/.exec(mine[mine.length - 1].text);
+  if (!m) throw new Error(`No 6-digit code in the email text: ${mine[mine.length - 1].text}`);
+  return m[1];
+}
+
+/** All emails captured so far (for tests that assert on what was or was not sent). */
+export function sentEmails(): { to: string; subject: string; text: string }[] {
+  return readFileSync(process.env.TEST_EMAIL_OUTBOX!, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
 }
 
 /** Make sure the opportunities are seeded and return them. */

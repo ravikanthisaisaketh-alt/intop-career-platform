@@ -13,11 +13,15 @@ const states = ['All','Remote','Andhra Pradesh','Telangana','Karnataka','Tamil N
 const modes = ['All','Remote','Hybrid','On-site'];
 const statuses = ['Saved','Applied','Assessment','Interview','Shortlisted','Offer','Rejected'];
 const interestOptions = ['AI/ML','Web Development','App Development','Data Science','Cybersecurity','Cloud','DevOps','UI/UX','Research','Finance','Marketing'];
-const api = async (resource:string, method='GET', data?:unknown, extra='') => {
+// The server's JSON shape depends on which resource is called (user, opportunities, saved, ...);
+// each caller reads the fields it needs. Typing it as `unknown` made every read a type error (BUG-1).
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+type ApiResult = any;
+const api = async (resource:string, method='GET', data?:unknown, extra='') : Promise<ApiResult> => {
   const res = await fetch(`/api/platform?resource=${resource}${extra}`, { method, headers:{'Content-Type':'application/json'}, body:data ? JSON.stringify(data) : undefined });
   const text = await res.text();
-  let json: Record<string, unknown> = {};
-  try { json = JSON.parse(text); } catch { throw new Error(text || `Server error (${res.status})`); }
+  let json: ApiResult = {};
+  try { json = JSON.parse(text) ?? {}; } catch { throw new Error(text || `Server error (${res.status})`); }
   if (!res.ok) throw new Error(String(json.error || json.message || 'Something went wrong'));
   return json;
 };
