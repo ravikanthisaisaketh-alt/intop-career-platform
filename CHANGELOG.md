@@ -31,3 +31,33 @@ Each entry: what changed, why, and what was considered and NOT chosen.
 - **Why:** the in-memory copy was never marked used, so used codes and tokens worked again; the `attempts` column was never incremented, so a 6-digit code could be guessed freely.
 - **Not chosen:** only deleting the in-memory copies (still allows unlimited guesses and races); a general rate limiter for the whole API (bigger change, tracked separately).
 - **Proof:** the 3 given tests (2 tagged `[BUG-5]` plus the reset-token test); 13 regression tests including parallel guesses and double-spend. 11 of them fail on the old code.
+
+## BUG-12: a deleted user's cookie became the hardcoded admin account
+- **What:** `getUser()` and `login` now use the database only (the in-memory mock users are no longer read anywhere). A session counts only if the token is HS256-signed, its `userId` is a JSON number in the 32-bit range, and that user exists. A database outage during a session check is an error (5xx), not "signed out". Login always performs one bcrypt comparison (against a dummy hash for unknown emails) so timing does not reveal which emails exist. `AUTH_SECRET` is now required (>= 32 chars, not a placeholder) with no fallback to the database URL or a built-in string; one module (`src/lib/secret.ts`) is the only source.
+- **Why:** with no DB row for an id, the old code returned a hardcoded admin account whose password was in the source.
+- **Not chosen:** keeping the mock store "for development" (a backdoor with a real person's email); returning `null` on database errors (would log everyone out during an outage and hide the failure).
+- **Left for approval:** `src/lib/mockStore.ts` is now dead code (still contains the old hardcoded credentials, and is in git history). Deleting it needs your OK.
+- **Found by the new tests:** a token with `userId: 1e21` crashed the query, and `userId: [1]` was coerced to user 1. Both fixed; `validId()` for `?id=` values got the same range check.
+
+## BUG-11: passwords were silently cut at 72 bytes
+- **What:** `src/lib/password.ts`. Up to 72 bytes: plain bcrypt as before (old accounts keep working, hash format unchanged). Above 72 bytes: bcrypt of a SHA-256 fingerprint, so every character counts. The scheme depends only on the candidate's length, so nothing extra is stored. Register, reset and Google sign-up all use it.
+- **Not chosen:** rejecting passwords over 72 bytes (the given test requires long passwords to be accepted and distinguished); marking hashes with a prefix (would break the given test that expects `$2b$12$` and old accounts); argon2 (a stack change you asked me not to make).
+- **Known limit:** an account that was created with a password over 72 bytes before this fix has a hash of only the first 72 bytes; it must use "forgot password" once.
+
+## BUG-8 / BUG-6: opportunity validation and updates
+- **What:** links must be http(s) (checked on create AND update); fields are bounded; update uses a schema WITHOUT defaults, so changing one field changes only that field (create still fills defaults). Unknown fields are ignored.
+- **Not chosen:** blacklisting `javascript:` (easy to bypass with case or whitespace tricks); patching the partial schema to remove defaults field by field.
+
+## BUG-7 / BUG-9: status and search
+- **What:** an unknown application status is a 400 (a missing one still means "Applied"). `%`, `_` and `\` in search/location are escaped, so they match literally; search text is capped at 100 characters.
+
+## HARDENING: the database enforces the rules
+- **What:** CHECK constraints on `users.role`, `applications.status`, `email_otps.purpose`; the allowed values are defined once in `schema.ts` and used by the app and the database. New indexes: notifications by user, OTP lookup.
+- **To apply to a database that already exists:** `npx drizzle-kit push` (the test database is updated automatically).
+
+## BUG-13: PDF upload failed
+- **What:** `serverExternalPackages: ['pdf-parse', 'pdfjs-dist']` in `next.config.ts`, so Next loads them from node_modules instead of bundling them (webpack made `pdfjs-dist` crash with `Object.defineProperty called on non-object`).
+
+## Security headers and config hygiene
+- **What:** `X-Content-Type-Options`, `X-Frame-Options: DENY`, `Referrer-Policy`, `Permissions-Policy` on every response, HSTS in production only, no `X-Powered-By`. `next.config.ts` now uses `export default`.
+- **Not done:** a Content-Security-Policy (needs a nonce setup for Next's inline scripts; tracked as future work).

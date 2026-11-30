@@ -93,3 +93,16 @@ New findings while fixing (not fixed, not in anyone's list yet):
 - Local registration now needs real SMTP or `EMAIL_CAPTURE_FILE` in `.env` (see `.env.example`). Your current `.env` has SMTP set, so registering locally sends real emails; set `EMAIL_CAPTURE_FILE=.dev-emails.jsonl` to avoid that.
 
 All of this is uncommitted.
+
+## Update: round 2 (BUG-6, 7, 8, 9, 11, 12, 13 + hardening)
+
+Latest full run: **170 tests, 168 passed, 2 failed**. Type errors 0, lint errors 0, `npm run build` succeeds.
+Only failing: `[BUG-10]` x2 (the chatbot is still the keyword matcher).
+New this round: 61 tests (10 unit, 51 regression). 39 of the 51 regression tests fail on the previous code (the other 12 guard protections that already held).
+
+Needs you:
+- Run `npx drizzle-kit push` for your local `intop_dev` and for Neon (adds CHECK constraints and two indexes).
+- Decide whether `src/lib/mockStore.ts` (dead code with old hardcoded credentials) may be deleted.
+- Accounts made before the fix with a password longer than 72 bytes must use "forgot password" once.
+
+Open (not started): BUG-10 chatbot; login rate limit; Content-Security-Policy; sessions are not revoked after a password reset; `created_at` timezone default; forgot-password timing difference.

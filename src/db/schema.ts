@@ -1,4 +1,12 @@
-import { pgTable, serial, text, integer, timestamp, boolean, uniqueIndex } from 'drizzle-orm/pg-core';
+import { pgTable, serial, text, integer, timestamp, boolean, uniqueIndex, index, check } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
+
+// Allowed values live in ONE place. The app validates against them and the database enforces them (CHECK constraints),
+// so a bug or a manual SQL edit cannot store a value the app does not understand.
+export const USER_ROLES = ['user', 'admin'] as const;
+export const APPLICATION_STATUSES = ['Saved', 'Applied', 'Assessment', 'Interview', 'Shortlisted', 'Rejected', 'Offer'] as const;
+export const OTP_PURPOSES = ['registration', 'password_reset'] as const;
+const sqlList = (values: readonly string[]) => sql.raw(values.map((v) => `'${v}'`).join(', '));
 
 export const users = pgTable('users', {
   id: serial('id').primaryKey(),
@@ -22,7 +30,7 @@ export const users = pgTable('users', {
   resumeName: text('resume_name').default(''),
   onboardingComplete: boolean('onboarding_complete').notNull().default(false),
   createdAt: timestamp('created_at').defaultNow().notNull(),
-});
+}, (table) => [check('users_role_check', sql`${table.role} in (${sqlList(USER_ROLES)})`)]);
 
 export const opportunities = pgTable('opportunities', {
   id: serial('id').primaryKey(),
@@ -61,7 +69,10 @@ export const applications = pgTable('applications', {
   status: text('status').notNull().default('Applied'),
   notes: text('notes').notNull().default(''),
   appliedAt: timestamp('applied_at').defaultNow().notNull(),
-}, (table) => [uniqueIndex('application_user_opportunity_idx').on(table.userId, table.opportunityId)]);
+}, (table) => [
+  uniqueIndex('application_user_opportunity_idx').on(table.userId, table.opportunityId),
+  check('applications_status_check', sql`${table.status} in (${sqlList(APPLICATION_STATUSES)})`),
+]);
 
 export const notifications = pgTable('notifications', {
   id: serial('id').primaryKey(),
@@ -70,7 +81,7 @@ export const notifications = pgTable('notifications', {
   message: text('message').notNull(),
   read: boolean('read').notNull().default(false),
   createdAt: timestamp('created_at').defaultNow().notNull(),
-});
+}, (table) => [index('notifications_user_idx').on(table.userId, table.createdAt)]);
 
 export const emailOtps = pgTable('email_otps', {
   id: serial('id').primaryKey(),
@@ -81,7 +92,10 @@ export const emailOtps = pgTable('email_otps', {
   attempts: integer('attempts').notNull().default(0),
   consumedAt: timestamp('consumed_at'),
   createdAt: timestamp('created_at').defaultNow().notNull(),
-});
+}, (table) => [
+  index('email_otps_lookup_idx').on(table.email, table.purpose, table.createdAt),
+  check('email_otps_purpose_check', sql`${table.purpose} in (${sqlList(OTP_PURPOSES)})`),
+]);
 
 export const passwordResetTokens = pgTable('password_reset_tokens', {
   id: serial('id').primaryKey(),

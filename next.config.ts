@@ -1,6 +1,22 @@
 import type { NextConfig } from 'next';
 
+const securityHeaders = [
+  { key: 'X-Content-Type-Options', value: 'nosniff' }, // browsers must not guess file types
+  { key: 'X-Frame-Options', value: 'DENY' }, // the app cannot be embedded in another site (clickjacking)
+  { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
+  { key: 'Permissions-Policy', value: 'camera=(), microphone=(), geolocation=(), payment=()' },
+  // HTTPS-only for two years. Only sent in production: on http://localhost it would be ignored anyway.
+  ...(process.env.NODE_ENV === 'production' ? [{ key: 'Strict-Transport-Security', value: 'max-age=63072000; includeSubDomains' }] : []),
+];
+
 const nextConfig: NextConfig = {
+  poweredByHeader: false, // do not advertise "X-Powered-By: Next.js"
+  // pdf-parse / pdfjs-dist are written for plain Node and crash when webpack bundles them (BUG-13: PDF upload failed).
+  // Listing them here makes Next load them straight from node_modules.
+  serverExternalPackages: ['pdf-parse', 'pdfjs-dist'],
+  async headers() {
+    return [{ source: '/:path*', headers: securityHeaders }];
+  },
   async rewrites() {
     return [
       { source: '/api/auth/register', destination: '/api/platform?resource=register' },
@@ -25,4 +41,4 @@ const nextConfig: NextConfig = {
     ];
   },
 };
-module.exports = nextConfig;
+export default nextConfig;

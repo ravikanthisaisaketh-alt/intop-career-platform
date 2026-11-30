@@ -1,13 +1,12 @@
 import { NextRequest } from 'next/server';
 import { db } from '@/db';
-import { users, opportunities, savedOpportunities, applications, notifications, emailOtps, passwordResetTokens } from '@/db/schema';
+import { users, opportunities, savedOpportunities, applications, notifications, emailOtps, passwordResetTokens, APPLICATION_STATUSES } from '@/db/schema';
 import { and, eq, desc, ilike, or, gt, lt, isNull, sql } from 'drizzle-orm';
 import { z } from 'zod';
-import bcrypt from 'bcryptjs';
-import { createSession, getUser, publicUser, errorResponse } from '@/lib/auth';
+import { createSession, getUser, publicUser, errorResponse, authSecret, MAX_DB_ID } from '@/lib/auth';
 import { ensureSeeded, matchOpportunity } from '@/lib/opportunities';
 import { generateOtp, hashOtp, generateResetToken, hashResetToken, sendEmail, renderRegistrationOtpEmail, renderPasswordResetOtpEmail } from '@/lib/email';
-import { mockUsers } from '@/lib/mockStore';
+import { hashPassword, verifyPassword, dummyPasswordHash } from '@/lib/password';
 import { cookies } from 'next/headers';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createRemoteJWKSet, jwtVerify, SignJWT } from 'jose';
@@ -127,10 +126,29 @@ const params = (req: NextRequest) => {
   }
   return p;
 };
-const validId = (v: string | null | undefined) => { const n = Number(v); return Number.isInteger(n) && n > 0 ? n : 0; };
+// Escape LIKE wildcards so a user's "%" or "_" is searched as plain text, not as a pattern (BUG-9).
+const like = (v: string) => `%${v.replace(/[\\%_]/g, '\\$&')}%`;
+const validId = (v: string | null | undefined) => { const n = Number(v); return Number.isInteger(n) && n > 0 && n <= MAX_DB_ID ? n : 0; };
 const accountSchema = z.object({ name: z.string().trim().min(2).max(100), email: z.email().max(200), password: z.string().min(8).max(100) });
-const opportunitySchema = z.object({ title:z.string().min(3), company:z.string().min(2), type:z.string().min(2), description:z.string().min(10), location:z.string().min(2), mode:z.string().min(2), salary:z.string().min(1), skills:z.array(z.string()).default([]), experience:z.string().default('Fresher'), deadline:z.coerce.date(), applicationUrl:z.url(), source:z.string().default('Company careers'), responsibilities:z.string().default(''), requirements:z.string().default(''), eligibility:z.string().default(''), verified:z.boolean().default(true), featured:z.boolean().default(false) });
-const statuses = ['Saved','Applied','Assessment','Interview','Shortlisted','Rejected','Offer'];
+// http(s) only: a "javascript:" or "data:" link would run script when someone clicks "Apply" (BUG-8).
+const httpUrl = z.url().max(2000).refine((u) => { try { return ['http:', 'https:'].includes(new URL(u).protocol); } catch { return false; } }, 'Only http(s) links are allowed');
+const opportunityFields = z.object({
+  title: z.string().trim().min(3).max(200), company: z.string().trim().min(2).max(200), type: z.string().trim().min(2).max(50),
+  description: z.string().trim().min(10).max(5000), location: z.string().trim().min(2).max(200), mode: z.string().trim().min(2).max(50),
+  salary: z.string().trim().min(1).max(100), skills: z.array(z.string().trim().min(1).max(50)).max(30), experience: z.string().trim().max(100),
+  deadline: z.coerce.date(), applicationUrl: httpUrl, source: z.string().trim().max(200),
+  responsibilities: z.string().max(5000), requirements: z.string().max(5000), eligibility: z.string().max(5000),
+  verified: z.boolean(), featured: z.boolean(),
+});
+// CREATE fills in defaults for the optional fields. UPDATE must not: a default would silently overwrite stored data (BUG-6).
+const opportunityCreateSchema = opportunityFields.extend({
+  skills: opportunityFields.shape.skills.default([]), experience: opportunityFields.shape.experience.default('Fresher'),
+  source: opportunityFields.shape.source.default('Company careers'), responsibilities: opportunityFields.shape.responsibilities.default(''),
+  requirements: opportunityFields.shape.requirements.default(''), eligibility: opportunityFields.shape.eligibility.default(''),
+  verified: opportunityFields.shape.verified.default(true), featured: opportunityFields.shape.featured.default(false),
+});
+const opportunityUpdateSchema = opportunityFields.partial();
+const statuses: readonly string[] = APPLICATION_STATUSES;
 const publicOrigin = (req: NextRequest) => process.env.APP_URL?.replace(/\/$/, '') || `${req.headers.get('x-forwarded-proto') || (process.env.NODE_ENV === 'production' ? 'https' : 'http')}://${req.headers.get('x-forwarded-host') || req.headers.get('host') || req.nextUrl.host}`;
 async function handleGet(req: NextRequest) {
   const p = params(req), root = p.get('resource'), id = p.get('id');
@@ -163,7 +181,7 @@ async function handleGet(req: NextRequest) {
       const email = payload.email.toLowerCase();
       let [account] = await db.select().from(users).where(eq(users.email, email)).limit(1);
       if (!account) {
-        [account] = await db.insert(users).values({name:typeof payload.name==='string'?payload.name:email.split('@')[0], email, passwordHash:await bcrypt.hash(randomBytes(32).toString('hex'),12)}).returning();
+        [account] = await db.insert(users).values({name:typeof payload.name==='string'?payload.name:email.split('@')[0], email, passwordHash:await hashPassword(randomBytes(32).toString('hex'))}).returning();
         await db.insert(notifications).values({userId:account.id,title:'Welcome to INTOP',message:'Complete your profile to discover opportunities that match your ambitions.'});
       }
       await createSession(account.id);
@@ -178,11 +196,11 @@ async function handleGet(req: NextRequest) {
       const [item] = await db.select().from(opportunities).where(eq(opportunities.id, validId(id))).limit(1);
       return item ? Response.json({ opportunity: item, match: matchOpportunity(item, user) }) : errorResponse('Opportunity not found', 404);
     }
-    const search = p.get('search')?.trim(), type = p.get('type'), location = p.get('location'), mode = p.get('mode');
+    const search = p.get('search')?.trim().slice(0, 100), type = p.get('type'), location = p.get('location'), mode = p.get('mode');
     const conditions = [];
-    if (search) conditions.push(or(ilike(opportunities.title, `%${search}%`), ilike(opportunities.company, `%${search}%`), ilike(opportunities.location, `%${search}%`), ilike(opportunities.description, `%${search}%`))!);
+    if (search) conditions.push(or(ilike(opportunities.title, like(search)), ilike(opportunities.company, like(search)), ilike(opportunities.location, like(search)), ilike(opportunities.description, like(search)))!);
     if (type && type !== 'All') conditions.push(eq(opportunities.type, type));
-    if (location && location !== 'All') conditions.push(ilike(opportunities.location, `%${location}%`));
+    if (location && location !== 'All') conditions.push(ilike(opportunities.location, like(location)));
     if (mode && mode !== 'All') conditions.push(eq(opportunities.mode, mode));
     const rows = await db.select().from(opportunities).where(conditions.length ? and(...conditions) : undefined).orderBy(desc(opportunities.featured), desc(opportunities.createdAt));
     const skillSearch = search?.toLowerCase();
@@ -248,7 +266,7 @@ async function handlePost(req: NextRequest) {
     if (outcome === 'locked') return errorResponse('Too many incorrect attempts. Please request a new code.', 429);
     if (outcome !== 'ok') return errorResponse('Invalid or expired verification code. Please check the code and try again.', 400);
 
-    const regSecret = new TextEncoder().encode(process.env.AUTH_SECRET || process.env.DATABASE_URL || 'development-only-change-me');
+    const regSecret = authSecret();
     const verificationToken = await new SignJWT({ email: emailRaw, purpose: 'registration_verified' })
       .setProtectedHeader({ alg: 'HS256' })
       .setIssuedAt()
@@ -267,7 +285,7 @@ async function handlePost(req: NextRequest) {
     const token = String(data.verificationToken || '');
     if (!token) return errorResponse('Please verify your email address with OTP before creating an account.', 403);
 
-    const regSecret = new TextEncoder().encode(process.env.AUTH_SECRET || process.env.DATABASE_URL || 'development-only-change-me');
+    const regSecret = authSecret();
     try {
       const { payload } = await jwtVerify(token, regSecret);
       if (payload.purpose !== 'registration_verified' || String(payload.email).toLowerCase() !== email) {
@@ -277,7 +295,7 @@ async function handlePost(req: NextRequest) {
       return errorResponse('Verification expired or invalid. Please verify your email again.', 403);
     }
 
-    const passwordHash = await bcrypt.hash(parsed.data.password, 12);
+    const passwordHash = await hashPassword(parsed.data.password);
     const createdUser = await db.transaction(async (tx) => {
       const [existing] = await tx.select({ id: users.id }).from(users).where(eq(users.email, email)).limit(1);
       if (existing) throw new InputError('An account with this email already exists', 409);
@@ -348,7 +366,7 @@ async function handlePost(req: NextRequest) {
     if (!password.success) return errorResponse('Password must be between 8 and 100 characters.');
 
     const tokenHash = hashResetToken(resetToken);
-    const newPasswordHash = await bcrypt.hash(password.data, 12);
+    const newPasswordHash = await hashPassword(password.data);
     // Use the token and change the password in ONE transaction. The token can be spent exactly once,
     // even when two requests arrive together, and it is not spent if the password update fails.
     const userId = await db.transaction(async (tx) => {
@@ -366,25 +384,15 @@ async function handlePost(req: NextRequest) {
 
   // 7. Login
   if (root === 'login') {
-    const email = String(data.email || '').toLowerCase().trim();
-    const password = String(data.password || '');
-    let foundUser: any = null;
+    const email = str(data.email).toLowerCase().trim();
+    const password = str(data.password).slice(0, 100); // 100 is the maximum accepted at registration
+    const [found] = email ? await db.select().from(users).where(eq(users.email, email)).limit(1) : [];
+    // ONE bcrypt comparison always runs, even for unknown emails, so response time does not reveal which emails have accounts.
+    const passwordOk = await verifyPassword(password, found?.passwordHash ?? (await dummyPasswordHash()));
+    if (!found || !passwordOk) return errorResponse('Invalid email or password', 401);
 
-    try {
-      const [user] = await db.select().from(users).where(eq(users.email, email)).limit(1);
-      if (user) foundUser = user;
-    } catch {}
-
-    if (!foundUser) {
-      foundUser = mockUsers.find(u => u.email.toLowerCase() === email);
-    }
-
-    if (!foundUser || !await bcrypt.compare(password, foundUser.passwordHash)) {
-      return errorResponse('Invalid email or password', 401);
-    }
-
-    await createSession(foundUser.id);
-    return Response.json({ user: publicUser(foundUser) });
+    await createSession(found.id);
+    return Response.json({ user: publicUser(found) });
   }
 
   if (root === 'logout') { (await cookies()).delete('intop_session'); return Response.json({ ok:true }); }
@@ -401,7 +409,8 @@ async function handlePost(req: NextRequest) {
 
   if (root === 'applications') {
     const opportunityId = validId(String(data.opportunityId));
-    const status = statuses.includes(data.status) ? data.status : 'Applied';
+    if (data.status !== undefined && !statuses.includes(data.status)) return errorResponse('Invalid application status');
+    const status: string = data.status ?? 'Applied';
     const [op] = await db.select({id:opportunities.id, title:opportunities.title}).from(opportunities).where(eq(opportunities.id, opportunityId)).limit(1);
     if (!op) return errorResponse('Opportunity not found', 404);
     // The application and its notification are saved together or not at all.
@@ -413,7 +422,7 @@ async function handlePost(req: NextRequest) {
   }
   if (root === 'opportunities') {
     if (user.role !== 'admin') return errorResponse('Administrator access required', 403);
-    const parsed = opportunitySchema.safeParse(data);
+    const parsed = opportunityCreateSchema.safeParse(data);
     if (!parsed.success) return errorResponse('Please complete all required opportunity fields.');
     const [item] = await db.insert(opportunities).values(parsed.data).returning();
     return Response.json({ opportunity:item }, { status:201 });
@@ -494,7 +503,7 @@ async function handlePut(req: NextRequest) {
   }
   if (root === 'opportunities') {
     if (user.role !== 'admin') return errorResponse('Administrator access required', 403);
-    const parsed = opportunitySchema.partial().safeParse(data);
+    const parsed = opportunityUpdateSchema.safeParse(data);
     if (!parsed.success) return errorResponse('Invalid opportunity details');
     if (Object.keys(parsed.data).length === 0) return errorResponse('Nothing to update');
     const [item] = await db.update(opportunities).set(parsed.data).where(eq(opportunities.id, validId(id))).returning();
