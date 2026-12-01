@@ -39,6 +39,10 @@ export type SendEmailOptions = {
 
 let smtpTransporter: ReturnType<typeof nodemailer.createTransport> | null = null;
 
+// Fail fast when the host blocks or cannot reach the mail server (some hosts block outbound SMTP).
+// Without these, nodemailer waits about 2 minutes and the user stares at a spinner.
+const SMTP_TIMEOUTS = { connectionTimeout: 10_000, greetingTimeout: 10_000, socketTimeout: 20_000 } as const;
+
 function getSmtpTransporter() {
   const user = process.env.SMTP_USER;
   const rawPass = process.env.SMTP_PASS;
@@ -60,6 +64,7 @@ function getSmtpTransporter() {
           user,
           pass,
         },
+        ...SMTP_TIMEOUTS,
       });
     } else {
       const port = Number(process.env.SMTP_PORT || 465);
@@ -73,6 +78,7 @@ function getSmtpTransporter() {
           user,
           pass,
         },
+        ...SMTP_TIMEOUTS,
       });
     }
   }
